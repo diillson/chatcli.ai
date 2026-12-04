@@ -59,7 +59,7 @@ An explicit `CHATCLI_BIND_ADDRESS` always wins. There is no `--bind` flag.
 On a loopback address (`127.0.0.1`, `::1`, `localhost`) the server may run with no credential: the machine is the trust boundary. On **any other address** a server with no credential would admit every caller as an administrator, so it refuses to start and exits with status 1:
 
 ```text
-refusing to serve an unauthenticated API on 0.0.0.0: every caller that can reach it would be admitted as an administrator. Set CHATCLI_SERVER_TOKEN (or --token) for a shared token, CHATCLI_JWT_SECRET for HS256 JWTs, CHATCLI_JWT_PUBLIC_KEY for RS256 JWTs, or CHATCLI_SERVER_TLS_CLIENT_CA (--tls-client-ca) for mTLS. To run without authentication, bind loopback instead (CHATCLI_BIND_ADDRESS=127.0.0.1)
+refusing to serve an unauthenticated API on 0.0.0.0: every caller that can reach it would be admitted as an administrator. Set CHATCLI_SERVER_TOKEN (or --token) for a shared token, CHATCLI_JWT_SECRET for HS512 or HS256 JWTs, CHATCLI_JWT_PUBLIC_KEY for ML-DSA-87 or RS256 JWTs, or CHATCLI_SERVER_TLS_CLIENT_CA (--tls-client-ca) for mTLS. To run without authentication, bind loopback instead (CHATCLI_BIND_ADDRESS=127.0.0.1)
 ```
 
 Any one of these satisfies the rule:
@@ -67,11 +67,11 @@ Any one of these satisfies the rule:
 | Credential | Setting | Caller identity |
 |---|---|---|
 | Shared token | `--token` / `CHATCLI_SERVER_TOKEN` | subject `legacy-token`, role `admin` |
-| HS256 JWTs | `CHATCLI_JWT_SECRET` | the token's `sub` and `role` claims |
-| RS256 JWTs | `CHATCLI_JWT_PUBLIC_KEY` | the token's `sub` and `role` claims |
+| JWTs verified with a shared secret (HS512, HS256) | `CHATCLI_JWT_SECRET` | the token's `sub` and `role` claims |
+| JWTs verified with public keys (ML-DSA-87, RS256) | `CHATCLI_JWT_PUBLIC_KEY` | the token's `sub` and `role` claims |
 | Mutual TLS | `--tls-client-ca` / `CHATCLI_SERVER_TLS_CLIENT_CA` (with `--tls-cert`/`--tls-key`) | `mtls:<certificate name>`, role `CHATCLI_MTLS_ROLE` |
 
-JWT material that is set but cannot be loaded is not a credential. When JWT is the only credential configured, the server refuses to start with `refusing to start: CHATCLI_JWT_PUBLIC_KEY is set but no RSA public key could be loaded: ...` (or the matching `CHATCLI_JWT_SECRET` message). When a token or mTLS is also configured, the server starts, logs the JWT error, and accepts only the working credentials.
+JWT material that is set but cannot be loaded is not a credential. When JWT is the only credential configured, the server refuses to start with `refusing to start: CHATCLI_JWT_PUBLIC_KEY is set but no RSA or ML-DSA-87 public key could be loaded: ...` (or the matching `CHATCLI_JWT_SECRET` message). When a token or mTLS is also configured, the server starts, logs the JWT error, and accepts only the working credentials.
 
 <Warning>
 The refusal is written to the structured log. In a container, a systemd unit or a pipe the server also writes that log to **stderr**, so `docker logs`/`kubectl logs` show it with no extra setting; on an interactive terminal it goes to the log file only. See [Logs](#logs).
@@ -108,13 +108,13 @@ A flag given on the command line wins over its env var. `chatcli server --help` 
 
 ## Environment variables
 
-Everything the local CLI reads (provider keys such as `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `*_MODEL`, `*_MAX_TOKENS`, `CHATCLI_CA_BUNDLE`) also configures the server. These are specific to server mode:
+Everything the local CLI reads (provider keys such as `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `*_MODEL`, `*_MAX_TOKENS`, `CHATCLI_CA_BUNDLE`, `CHATCLI_TLS_PQ`) also configures the server. These are specific to server mode:
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `CHATCLI_BIND_ADDRESS` | `127.0.0.1`, or `0.0.0.0` in Kubernetes | Listen address |
-| `CHATCLI_JWT_SECRET` | `""` | HS256 shared secret. A value that is PEM or a path to a PEM file is treated as an RSA key (RS256) |
-| `CHATCLI_JWT_PUBLIC_KEY` | `""` | RS256 public key(s): inline PEM or a path. Several PEM blocks are all trusted. Wins over `CHATCLI_JWT_SECRET` |
+| `CHATCLI_JWT_SECRET` | `""` | Shared secret that verifies HS512 and HS256 tokens. A value that is PEM or a path to a PEM file is read as public keys instead (RS256 or ML-DSA-87) |
+| `CHATCLI_JWT_PUBLIC_KEY` | `""` | Public key(s), inline PEM or a path: RSA keys verify RS256, ML-DSA-87 keys verify ML-DSA-87. Several PEM blocks are all trusted, and both kinds may share one file. Wins over `CHATCLI_JWT_SECRET` |
 | `CHATCLI_JWT_ISSUER` | `""` | When set, the token's `iss` must equal it |
 | `CHATCLI_JWT_AUDIENCE` | `""` | When set, the token's `aud` must equal it (a single string) |
 | `CHATCLI_MTLS_ROLE` | `user` | Role of a caller identified by its client certificate alone |
@@ -148,27 +148,73 @@ Callers send the credential as gRPC metadata `authorization: Bearer <token>`. `c
 
     Every caller with the token is the same principal, `legacy-token`, with role `admin`. That also means they share one rate-limit bucket.
   </Tab>
-  <Tab title="JWT (HS256 or RS256)">
+  <Tab title="JWT">
     ```bash
-    # HS256: one shared secret signs and verifies
+    # Shared secret: one secret signs and verifies (HS512 and HS256)
     export CHATCLI_JWT_SECRET="$(openssl rand -hex 32)"
 
-    # or RS256: the server only holds the public key
-    # export CHATCLI_JWT_PUBLIC_KEY=/etc/chatcli/jwt-public.pem
+    # or public keys: the server only holds the public key (ML-DSA-87 or RS256)
+    # export CHATCLI_JWT_PUBLIC_KEY=/etc/chatcli/jwt-signing.pub
 
     export CHATCLI_JWT_ISSUER=chatcli          # optional
     export CHATCLI_JWT_AUDIENCE=chatcli-api    # optional
     chatcli server
     ```
 
+    The configured material decides which algorithms are accepted, never the token:
+
+    | Material | Accepted algorithms |
+    |---|---|
+    | ML-DSA-87 public keys in `CHATCLI_JWT_PUBLIC_KEY` | `ML-DSA-87` (post-quantum, FIPS 204) |
+    | RSA public keys in `CHATCLI_JWT_PUBLIC_KEY` | `RS256` |
+    | Both kinds in the same file | both, each against its own keys (a migration window) |
+    | Shared secret in `CHATCLI_JWT_SECRET` | `HS512` and `HS256` |
+
+    Public keys never verify HMAC tokens, and a shared secret never verifies signatures. Of the ML-DSA parameter sets only ML-DSA-87 is accepted: an ML-DSA-44 or ML-DSA-65 key stops the server. A deployment that already runs keeps working as it is: RSA-only material still means RS256, and HS256 tokens keep verifying. `/config server` lists every algorithm the configured material accepts; see [Post-Quantum Cryptography](/security/post-quantum#server-tokens-jwt) for the full picture.
+
     The server checks, in order:
 
-    - the header `alg` equals the configured algorithm (`HS256` or `RS256`); `none` and mismatches are rejected;
+    - the header `alg` is one the configured material accepts (table above); `none` and any other algorithm are rejected;
     - the signature;
     - `exp` is **required** (a token without it is rejected), with 30 seconds of clock skew; `nbf` is honored when present;
     - `iss` and `aud`, only when `CHATCLI_JWT_ISSUER` / `CHATCLI_JWT_AUDIENCE` are set.
 
     Claims read: `sub` (default `jwt-user`), `role`, `email`, `tenant_id`.
+
+    **Issue tokens with `chatcli jwt`:**
+
+    The server verifies tokens and never issues them; `chatcli jwt` does, on the machine that holds the signing key.
+
+    ```bash
+    # ML-DSA-87: create the key pair once
+    chatcli jwt keygen --output ./jwt       # jwt-signing.key (0600) and jwt-signing.pub (0644)
+
+    # On the server, trust the public key
+    export CHATCLI_JWT_PUBLIC_KEY=./jwt/jwt-signing.pub
+
+    # Sign a token: it is the only thing printed on standard output
+    JWT="$(chatcli jwt sign --key ./jwt/jwt-signing.key \
+      --subject alice@example.com --role user \
+      --issuer chatcli --audience chatcli-api --ttl 1h)"
+
+    # Shared secret instead: read from the named variable, HS512 unless --alg HS256
+    JWT="$(chatcli jwt sign --secret-env CHATCLI_JWT_SECRET \
+      --subject alice@example.com --role user \
+      --issuer chatcli --audience chatcli-api)"
+    ```
+
+    | `chatcli jwt sign` flag | Default | Meaning |
+    |---|---|---|
+    | `--key <path>` | none | ML-DSA-87 signing key written by `chatcli jwt keygen` |
+    | `--secret-env <VAR>` | none | Name of the environment variable that holds the shared secret (the secret is never a flag) |
+    | `--alg HS512\|HS256` | `HS512` | Algorithm for a shared secret |
+    | `--subject <id>` | required | `sub` claim |
+    | `--role viewer\|user\|admin` | none | `role` claim, see [Roles](#roles) |
+    | `--ttl <duration>` | `1h` | Lifetime (`exp`); positive, at most `2160h` (90 days) |
+    | `--issuer <iss>`, `--audience <aud>` | none | `iss` and `aud` claims |
+    | `--tenant <id>`, `--email <addr>` | none | `tenant_id` and `email` claims |
+
+    `chatcli jwt keygen` refuses to overwrite an existing key.
 
     **Mint a test token with openssl (HS256):**
 
@@ -266,6 +312,19 @@ openssl x509 -req -in alice.csr -CA ca.crt -CAkey ca.key -CAcreateserial \
 ```
 
 The certificate is read once at startup: a renewed certificate takes effect after a restart.
+
+### Post-quantum key exchange
+
+Every TLS connection negotiates a hybrid key exchange (a classical curve with ML-KEM, FIPS 203) whenever the other side supports one, so traffic recorded today is protected against later decryption. `CHATCLI_TLS_PQ` decides what happens when the other side does not support one: `prefer` (the default) falls back to a classical key exchange, `require` refuses it between ChatCLI components (client, server, operator, health probe), and `cnsa` allows only `SecP384r1MLKEM1024` (ML-KEM-1024 with P-384, the CNSA 2.0 parameter set) between them. `require-all` and `cnsa-all` also refuse a classical key exchange to other services (LLM providers, webhooks, SMTP). The table of modes is in [Post-Quantum Cryptography](/security/post-quantum#tls).
+
+- One end is enough: a `cnsa` server and a default client negotiate ML-KEM-1024, and the reverse, so a strict mode can be rolled out one side at a time.
+- A strict mode (anything but `prefer`) has no plaintext between ChatCLI components: the server refuses to start without `--tls-cert` and `--tls-key` (`The post-quantum TLS mode requires TLS: set the server certificate and key`), a client refuses `CHATCLI_ALLOW_INSECURE=true`, and `chatcli healthcheck` refuses to run without a server certificate. Strict modes imply TLS 1.3.
+- A strict mode applies to whatever terminates TLS: an ingress, mesh sidecar or load balancer in front of the server must support those groups.
+- A value that is not valid stops the server at startup.
+- Kubernetes: `security.tlsPostQuantum` in the Helm chart, `spec.server.security.tlsPostQuantum` on an Instance.
+- `/config security` shows the mode in effect, and [`chatcli healthcheck -show-tls`](#health-checks) prints what a connection negotiated.
+
+Certificates are still signed with classical algorithms, because public CAs do not issue post-quantum certificates yet: the certificate protects against impersonation today, and the hybrid key exchange is what protects recorded traffic. The TLS 1.3 record cipher is chosen by the Go TLS stack and cannot be pinned.
 
 ## LLM credentials
 
@@ -473,7 +532,14 @@ message AnalyzeIssueResponse {
 ```bash
 chatcli healthcheck                        # on the server's host or in its container
 chatcli healthcheck -addr db-host:50051    # another address
+chatcli healthcheck -show-tls              # also print what the TLS handshake negotiated
 curl -s http://localhost:9090/healthz
+```
+
+With `-show-tls` the check adds one line about the handshake (`TLS: none (plaintext connection)` against a plaintext server):
+
+```text
+TLS: TLS 1.3, key exchange X25519MLKEM768 (post-quantum hybrid), cipher TLS_AES_128_GCM_SHA256
 ```
 
 `chatcli healthcheck` makes one `grpc.health.v1.Health/Check` and exits `0` when the answer is `SERVING`, `1` when it is anything else or the server does not answer (the reason goes to stderr), and `2` on a usage error. It is the image's `HEALTHCHECK`.
@@ -486,8 +552,9 @@ curl -s http://localhost:9090/healthz
 | `-tls-cert` | the local server's certificate | The certificate the server serves. Turns TLS on, and is the only certificate trusted |
 | `-tls-server-name` | the certificate's first DNS name or IP | Name to verify the certificate by |
 | `-tls-client-cert`, `-tls-client-key` | `CHATCLI_TLS_CLIENT_CERT`, `CHATCLI_TLS_CLIENT_KEY` | Client pair for a server that requires mTLS, the same one `chatcli connect` uses |
+| `-show-tls` | off | Print the negotiated TLS version, the key exchange group (and whether it is post-quantum) and the cipher suite |
 
-The local server's settings are resolved the way the server resolves them: the `CHATCLI_SERVER_*` variables, overridden by the flags of the running `chatcli server` process (the operator configures the server through flags), with `CHATCLI_BIND_ADDRESS` deciding where to dial. With TLS the check trusts exactly the certificate the server is configured to serve and verifies it by one of its names, expiry included: nothing is skipped and there is no CA to provision. The health RPCs skip the bearer check, but with mTLS the TLS handshake still needs a client certificate, so the check fails naming the two variables until they are set. A kubelet `grpc` probe cannot do TLS, which is why the Helm chart probes `/healthz` and a TCP connect instead.
+The local server's settings are resolved the way the server resolves them: the `CHATCLI_SERVER_*` variables, overridden by the flags of the running `chatcli server` process (the operator configures the server through flags), with `CHATCLI_BIND_ADDRESS` deciding where to dial. With TLS the check trusts exactly the certificate the server is configured to serve and verifies it by one of its names, expiry included: nothing is skipped and there is no CA to provision. The health RPCs skip the bearer check, but with mTLS the TLS handshake still needs a client certificate, so the check fails naming the two variables until they are set. The check reads `CHATCLI_TLS_PQ` like the server does: under a strict mode it accepts only the key exchange that mode allows, and refuses to run without a server certificate. A kubelet `grpc` probe cannot do TLS, which is why the Helm chart probes `/healthz` and a TCP connect instead.
 
 ## Metrics
 
@@ -557,6 +624,8 @@ export CHATCLI_AUDIT_LOG_PATH=/var/log/chatcli/audit.jsonl   # must be absolute
 
 Every RPC appends one JSON line to a hash-chained, file-locked trail (the same trail the LLM request auditor writes, so both kinds of entries interleave in one verifiable chain). Fields: `timestamp`, `kind` (`grpc`), `request_id`, `action` (RPC name), `actor` (`user:<subject>` or `anonymous`), `role`, `ip`, `client_id`, `method`, `resource`, `result` (`success`, `error`, `denied`), `duration`. A relative path disables the file with an error in the log. Entries also go to the structured log under the `audit` logger.
 
+The chain is hashed with SHA-512 (`chain_v: 3`). Entries that earlier versions wrote with SHA-256 keep verifying: a trail moves to SHA-512 at the first entry a current version appends, and nothing is rewritten. `/config security verify-audit` reports how many entries use each hash and warns when an older ChatCLI is still appending to the trail. A trail written by this version cannot be verified by an older ChatCLI.
+
 ## Logs
 
 The server uses a structured JSON logger:
@@ -601,8 +670,8 @@ gRPC keeps one HTTP/2 connection open, so a ClusterIP Service pins each client t
     Clients keep failing with `authentication failed` until they use the new token. To avoid a hard cut-over, add JWTs first (both credentials work at the same time) and retire the shared token later.
   </Accordion>
   <Accordion title="Rotate JWT keys">
-    - **HS256**: one secret signs and verifies; changing `CHATCLI_JWT_SECRET` invalidates every issued token at the restart. Keep tokens short-lived.
-    - **RS256**: `CHATCLI_JWT_PUBLIC_KEY` may hold several PEM blocks, and a token verified by any of them is accepted. Add the new public key next to the old one, restart, switch your issuer to the new private key, and remove the old key once the old tokens have expired.
+    - **Shared secret (HS512, HS256)**: one secret signs and verifies; changing `CHATCLI_JWT_SECRET` invalidates every issued token at the restart. Keep tokens short-lived.
+    - **Public keys (ML-DSA-87, RS256)**: `CHATCLI_JWT_PUBLIC_KEY` may hold several PEM blocks, and a token verified by any of them is accepted. Add the new public key next to the old one, restart, switch your issuer to the new private key, and remove the old key once the old tokens have expired. The same steps move an issuer from RS256 to ML-DSA-87: the file may hold RSA and ML-DSA-87 keys at once, each verifying only its own algorithm.
   </Accordion>
   <Accordion title="Renew TLS certificates">
     The certificate and the client CA bundle are loaded at startup. After renewing the files (or the Secret), restart the server. The operator rolls Instance pods when a referenced Secret changes; with the Helm chart run `kubectl rollout restart`.
@@ -622,7 +691,10 @@ gRPC keeps one HTTP/2 connection open, so a ClusterIP Service pins each client t
 |---|---|---|
 | Process or container exits with status 1 and prints nothing | Stderr is a terminal (the log went to the file only), or `CHATCLI_LOG_STDERR=false` | Read `LOG_FILE`, or run with `CHATCLI_LOG_STDERR=true`; in a container the refusal is already in `docker logs`/`kubectl logs` |
 | `refusing to serve an unauthenticated API on 0.0.0.0: …` | Reachable bind (Kubernetes, or `CHATCLI_BIND_ADDRESS=0.0.0.0`) with no credential | Set `CHATCLI_SERVER_TOKEN`, JWT material or a client CA; or bind `127.0.0.1` |
-| `refusing to start: CHATCLI_JWT_PUBLIC_KEY is set but no RSA public key could be loaded: …` | Wrong path or not a PEM public key, and JWT is the only credential | Fix the key (PEM `PUBLIC KEY`, `RSA PUBLIC KEY` or `CERTIFICATE`) |
+| `refusing to start: CHATCLI_JWT_PUBLIC_KEY is set but no RSA or ML-DSA-87 public key could be loaded: …` | Wrong path, not a PEM public key, or an ML-DSA-44/ML-DSA-65 key, and JWT is the only credential | Fix the key: an RSA key (PEM `PUBLIC KEY`, `RSA PUBLIC KEY` or `CERTIFICATE`) or the `jwt-signing.pub` written by `chatcli jwt keygen` |
+| `The post-quantum TLS mode requires TLS: set the server certificate and key` | `CHATCLI_TLS_PQ` is a strict mode and the server has no certificate | Set `--tls-cert` and `--tls-key`, or go back to `prefer` |
+| `Invalid post-quantum TLS mode (CHATCLI_TLS_PQ)` | The value is not `prefer`, `require`, `require-all`, `cnsa` or `cnsa-all` | Fix the value |
+| Client: `CHATCLI_ALLOW_INSECURE=true asks for a plaintext connection, but …` | The client's `CHATCLI_TLS_PQ` is a strict mode, which has no plaintext | Connect with `--tls` or `--ca-cert`, or remove the strict mode on the client |
 | `FATAL: TLS certificate load failed: … (cert=…, key=…)` | Cert or key missing, unreadable or mismatched | Check the paths and that the key matches the certificate |
 | `FATAL: --tls-client-ca requires --tls-cert and --tls-key` | mTLS without server TLS | Add the server certificate and key |
 | `FATAL: --tls-cert is set (…) but --tls-key is not: refusing to start a plaintext listener` (or `--tls-key is set … but --tls-cert is not`) | Half a TLS pair | Set both paths, or neither for plaintext |

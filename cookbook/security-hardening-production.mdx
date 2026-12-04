@@ -29,9 +29,9 @@ Read this before you choose settings. It explains what each control does and doe
 | Area | Behavior |
 |---|---|
 | Listener | gRPC on port 50051. Inside Kubernetes it binds every interface, and **refuses to start** without a credential (token, JWT material or client CA). JWT material that fails to load does not count: if it is the only credential, the server refuses to start. |
-| TLS | Optional on the server, TLS 1.3 minimum when on. The operator always dials TLS, so an operator-managed Instance must enable it. |
+| TLS | Optional on the server, TLS 1.3 minimum when on. The operator always dials TLS, so an operator-managed Instance must enable it. Every connection negotiates a hybrid post-quantum key exchange (a classical curve with ML-KEM) when the other side supports one; `CHATCLI_TLS_PQ` can refuse the classical fallback (step 2). Certificates are still signed with classical algorithms. |
 | Shared token | Every holder is the same identity (`legacy-token`) with the **admin** role, and they all share one rate-limit bucket. |
-| JWT | HS256 (`CHATCLI_JWT_SECRET`) or RS256 (`CHATCLI_JWT_PUBLIC_KEY`), never both. `exp` is required; `iss` and `aud` are checked when configured. The server verifies tokens but never issues them. |
+| JWT | A shared secret (`CHATCLI_JWT_SECRET`, accepts HS512 and HS256) or public keys (`CHATCLI_JWT_PUBLIC_KEY`: ML-DSA-87 keys accept ML-DSA-87, RSA keys accept RS256), never a secret and public keys together. The configured material decides what is accepted, never the token. `exp` is required; `iss` and `aud` are checked when configured. The server verifies tokens but never issues them; `chatcli jwt` does. |
 | mTLS | `CHATCLI_SERVER_TLS_CLIENT_CA` makes **every** connection present a client certificate. A caller with only a certificate gets `CHATCLI_MTLS_ROLE` (default `user`). A bearer token, when present, wins over the certificate. |
 | Roles | `admin`, `user` (JWT `operator` or `user`) and `readonly` (JWT `viewer` or `readonly`). Roles are enforced only on the pipeline execution RPCs (admin), some hub operations, plugin management and remote plugins (a read-only caller lists and downloads none). A read-only caller can still send prompts and manage its sessions, so treat every valid credential as permission to spend your LLM budget. |
 | Rate limit | Per authenticated subject, 10 requests per second with a burst of 20 by default. It is always on. |
@@ -51,20 +51,28 @@ Read this before you choose settings. It explains what each control does and doe
 
     Server chart: put `CHATCLI_SERVER_TOKEN` in the Secret named by `secrets.existingSecret`, or set `server.token`, which the chart stores in a Secret and never passes as a command-line argument. Instance: `spec.server.token: {name: chatcli-token, key: token}`.
   </Tab>
-  <Tab title="JWT HS256">
-    One shared secret verifies tokens you mint, each with its own subject, role and expiry.
+  <Tab title="JWT shared secret">
+    One shared secret verifies tokens you mint, each with its own subject, role and expiry. The server accepts HS512 and HS256 tokens signed with it.
 
     ```bash
     kubectl -n chatcli create secret generic chatcli-jwt \
       --from-literal=secret="$(openssl rand -hex 32)"
     ```
 
-    Server chart: `security.jwtSecretRef: {name: chatcli-jwt, key: secret}`, plus `security.jwtIssuer` and `security.jwtAudience` (leave the inline `security.jwtSecret` empty: setting both fails the render). Instance: `spec.server.security.jwtSecretRef`, `jwtIssuer`, `jwtAudience`; the operator then mints its own short-lived tokens with the same secret.
+    Server chart: `security.jwtSecretRef: {name: chatcli-jwt, key: secret}`, plus `security.jwtIssuer` and `security.jwtAudience` (leave the inline `security.jwtSecret` empty: setting both fails the render). Instance: `spec.server.security.jwtSecretRef`, `jwtIssuer`, `jwtAudience`; the operator then mints its own short-lived tokens with the same secret, with the algorithm in `spec.server.security.jwtAlgorithm` (`HS256` by default, or `HS512`; keep `HS256` while the Instance runs an older server image).
 
-    The server does not issue tokens. Mint them with your identity system, or, for a first test, with this script (standard library only):
+    The server does not issue tokens. Mint them with your identity system, or with `chatcli jwt sign`, which reads the secret from the environment variable you name (never from a flag) and signs with HS512 unless you pass `--alg HS256`:
 
     ```bash
     export JWT_SECRET="$(kubectl -n chatcli get secret chatcli-jwt -o jsonpath='{.data.secret}' | base64 -d)"
+    JWT="$(chatcli jwt sign --secret-env JWT_SECRET \
+      --subject alice@example.com --role user \
+      --issuer chatcli-prod --audience chatcli --ttl 1h)"
+    ```
+
+    `--role` takes `viewer`, `user` or `admin`; `--issuer` and `--audience` must equal `security.jwtIssuer` and `security.jwtAudience`; `--ttl` defaults to `1h` and cannot exceed `2160h` (90 days). Without the CLI, this script does the same with HS256 (standard library only):
+
+    ```bash
     python3 - <<'EOF'
     import base64, hashlib, hmac, json, os, time
     b64 = lambda d: base64.urlsafe_b64encode(d).rstrip(b"=")
@@ -81,15 +89,26 @@ Read this before you choose settings. It explains what each control does and doe
     EOF
     ```
   </Tab>
-  <Tab title="JWT RS256">
-    Your identity provider signs, and the server holds only the public key.
+  <Tab title="JWT public key">
+    The issuer signs, and the server holds only the public key. An RSA key accepts RS256 tokens (your identity provider's), and an ML-DSA-87 key accepts ML-DSA-87 tokens, the post-quantum signature (FIPS 204). The file may hold both kinds while you move from one issuer to the other; each key verifies only its own algorithm.
 
     ```bash
+    # RS256: the public key of your identity provider
     kubectl -n chatcli create secret generic chatcli-jwt-pub \
       --from-file=public.pem=idp-public.pem
+
+    # or ML-DSA-87: create the key pair with chatcli and publish only the public half
+    chatcli jwt keygen --output ./jwt        # jwt-signing.key (0600) and jwt-signing.pub (0644)
+    kubectl -n chatcli create secret generic chatcli-jwt-pub \
+      --from-file=public.pem=./jwt/jwt-signing.pub
+    JWT="$(chatcli jwt sign --key ./jwt/jwt-signing.key \
+      --subject alice@example.com --role user \
+      --issuer chatcli-prod --audience chatcli --ttl 1h)"
     ```
 
-    Server chart: `security.jwtPublicKeyRef: {name: chatcli-jwt-pub, key: public.pem}` (not together with the inline `security.jwtPublicKey`: both fail the render). Instance: `spec.server.security.jwtPublicKeyRef`. The operator cannot mint RS256 tokens, so it needs its own credential: `spec.server.security.operatorTokenRef` (a token your IdP issued for it) or `operatorClientCertSecretName`.
+    Keep `jwt-signing.key` out of the cluster. Only ML-DSA-87 is accepted: an ML-DSA-44 or ML-DSA-65 key stops the server.
+
+    Server chart: `security.jwtPublicKeyRef: {name: chatcli-jwt-pub, key: public.pem}` (not together with the inline `security.jwtPublicKey`: both fail the render). Instance: `spec.server.security.jwtPublicKeyRef`. With only public keys the operator cannot mint tokens, so it needs its own credential: `spec.server.security.operatorTokenRef` (a token the issuer signed for it) or `operatorClientCertSecretName`.
 
     The `aud` claim is compared as a single string. Tokens whose `aud` is a list are rejected when `jwtAudience` is set.
   </Tab>
@@ -136,9 +155,22 @@ tls:
 
 cert-manager renewals change the Secret, but the server reads the certificate only at startup. Restart the Deployment after a renewal, or use an operator-managed Instance, which rolls its pods when the TLS Secret changes.
 
+### Post-quantum key exchange
+
+With TLS on, ChatCLI clients, the operator and the server negotiate a hybrid key exchange (a classical curve with ML-KEM, FIPS 203) on their own, which protects recorded traffic against later decryption. By default (`prefer`) a peer without one still connects with a classical key exchange. To refuse that between ChatCLI components, set `security.tlsPostQuantum` in the server chart (`spec.server.security.tlsPostQuantum` on an Instance, `CHATCLI_TLS_PQ` elsewhere) to `require`, or to `cnsa` for ML-KEM-1024 with P-384 only (`SecP384r1MLKEM1024`, the CNSA 2.0 parameter set). `require-all` and `cnsa-all` also refuse a classical key exchange to LLM providers, webhooks and SMTP, so confirm that every one of them supports a hybrid group first.
+
+Before you turn a strict mode on:
+
+- One end is enough, so you can set the server first and the clients later: a `cnsa` server and a default client negotiate ML-KEM-1024.
+- The server refuses to start without a certificate, clients refuse `CHATCLI_ALLOW_INSECURE=true`, and `chatcli healthcheck` refuses to run without the server certificate.
+- Whatever terminates TLS in front of the server (ingress, mesh sidecar, load balancer) must support those groups, and so must any tool that is not ChatCLI: the `openssl s_client` and `grpcurl` checks in step 9 need a build that offers the group that mode requires.
+- On the operator chart, `security.tlsPostQuantum` in a strict mode makes the operator refuse to start unless its REST API serves TLS (`security.apiTLS.*`, step 7).
+
+The certificate itself stays classical: public CAs do not issue post-quantum certificates yet. [Post-Quantum Cryptography](/security/post-quantum#tls) has the table of modes and the limits.
+
 ## Step 3: Deploy the server with hardened values
 
-Every key below exists in the chart's schema, which rejects unknown keys. This example uses HS256 JWTs.
+Every key below exists in the chart's schema, which rejects unknown keys. This example uses JWTs verified with a shared secret.
 
 ```bash
 kubectl -n chatcli create secret generic chatcli-llm-keys \
@@ -171,6 +203,7 @@ security:
     key: secret
   jwtIssuer: chatcli-prod
   jwtAudience: chatcli
+  # tlsPostQuantum: require     # refuse a classical key exchange between ChatCLI components (step 2)
   rateLimitRps: 20
   rateLimitBurst: 40
   auditLogPath: /var/log/chatcli/audit.jsonl
@@ -249,6 +282,7 @@ spec:
     security:
       rateLimitRps: 20
       rateLimitBurst: 40
+      # tlsPostQuantum: require                 # step 2
       # enableReflection stays unset (false)
   features:
     encryptionKeyRef: {name: chatcli-encryption-key, key: key}
@@ -259,13 +293,15 @@ spec:
 
 ## Step 4: Audit trail
 
-With `CHATCLI_AUDIT_LOG_PATH` (chart `security.auditLogPath`, Instance `spec.server.security.auditLogPath`), the server appends one JSON line per RPC to a hash-chained file. Each line records the time, action and method, the caller (`user:<subject>` or `anonymous`), the role, the client host, the result (`success`, `error` or `denied`) and the duration. The path must be absolute and on a writable, persistent volume, as in step 3. On an Instance the only writable paths are `emptyDir` volumes, lost when the pod restarts, unless you enable persistence.
+With `CHATCLI_AUDIT_LOG_PATH` (chart `security.auditLogPath`, Instance `spec.server.security.auditLogPath`), the server appends one JSON line per RPC to a file chained with SHA-512 hashes (`chain_v: 3`). Each line records the time, action and method, the caller (`user:<subject>` or `anonymous`), the role, the client host, the result (`success`, `error` or `denied`) and the duration. The path must be absolute and on a writable, persistent volume, as in step 3. On an Instance the only writable paths are `emptyDir` volumes, lost when the pod restarts, unless you enable persistence.
 
 To check that nobody edited the file, read it from the volume (for example in a helper pod that mounts the same PVC) and run, in the `chatcli` REPL:
 
 ```text
 /config security verify-audit /path/to/audit.jsonl
 ```
+
+A trail that an earlier version started with SHA-256 keeps verifying: it moves to SHA-512 at the first entry a current version appends, and nothing is rewritten. The command reports how many entries use each hash and warns when an older ChatCLI is still appending to the trail. Run it with a current ChatCLI: an older one cannot verify a trail written by this version.
 
 The operator does not write a file audit log. It records its actions as `AuditEvent` resources, readable with `kubectl get auditevents -A` and exportable through `GET /api/v1/audit/export`. Enable the Kubernetes API server audit log to capture who changed ChatCLI resources.
 
@@ -282,11 +318,19 @@ These matter only if the server runs agent work or loads plugins.
 - **Plugins.** At load, every tool plugin and [provider plugin](/extensions/provider-plugins) needs a detached signature (`<plugin>.sig`) that verifies against a trusted public key — in `~/.chatcli/trusted-keys/`, or for a fleet in the managed `/etc/chatcli/trusted-keys/` that every user trusts. Unsigned plugins, and plugins on a machine with no trusted key, are skipped unless `CHATCLI_ALLOW_UNSIGNED_PLUGINS=true`, which you must never set in production. A plugin whose signature does not verify is always skipped.
 
   ```bash
-  chatcli plugin keygen --output ./keys                    # plugin-signing.key and plugin-signing.pub
+  chatcli plugin keygen --output ./keys                    # hybrid key (Ed25519 + ML-DSA-87): plugin-signing.key and plugin-signing.pub
   chatcli plugin sign --binary ./my-plugin --key ./keys/plugin-signing.key
   chatcli plugin trust --key ./keys/plugin-signing.pub      # on each machine that loads it
-  chatcli plugin verify --binary ./my-plugin
+  chatcli plugin verify --binary ./my-plugin               # says whether the signature is hybrid or Ed25519 alone
   ```
+
+  A new key is hybrid: the signature carries an Ed25519 and an ML-DSA-87 half, and a trusted hybrid key accepts only a signature with both. Its fingerprint reads `SHA512:...`; a classical key's reads `SHA256:...`. If you already sign with an Ed25519 key, it and its signatures keep working, and this adds the ML-DSA-87 half while keeping the Ed25519 key:
+
+  ```bash
+  chatcli plugin keygen --upgrade --output ./keys
+  ```
+
+  Sign the plugins again with the upgraded key. An install that pinned your earlier fingerprint accepts the hybrid successor without asking, moves its pin to the hybrid fingerprint and never goes back; your other plugins keep loading under the classical key until you update them. `chatcli plugin trust list` shows which trusted keys are hybrid. See [Post-Quantum Cryptography](/security/post-quantum#plugins).
 
   In a pod, `~/.chatcli` is `/home/chatcli/.chatcli`. Mount the trusted public keys at `/home/chatcli/.chatcli/trusted-keys` with `extraVolumes`/`extraVolumeMounts`. Keep the private key out of the cluster.
 
@@ -302,7 +346,7 @@ These matter only if the server runs agent work or loads plugins.
     `security.devMode: true` (`CHATCLI_OPERATOR_DEV_MODE`) makes the REST API accept every caller as admin while no keys are loaded. The variable is read with boolean semantics, case-insensitively: `true`, `TRUE`, `1` and `t` all turn it on, and the startup log reports the same mode the API applies. Keep it `false`.
   </Step>
   <Step title="TLS for the REST API">
-    Terminate TLS at your ingress, or serve HTTPS (TLS 1.3) from the operator itself:
+    Terminate TLS at your ingress, or serve HTTPS (TLS 1.3) from the operator itself. With `security.tlsPostQuantum` in a strict mode on the operator chart, serving it from the operator is mandatory: the operator refuses to start unless `security.apiTLS.*` is set.
 
     ```yaml
     # values-operator.yaml
@@ -365,6 +409,13 @@ Use the same command for `ghcr.io/diillson/chatcli-operator:1.232.1`. Pin image 
     kubectl -n chatcli exec deploy/chatcli -- chatcli healthcheck   # localhost:50051 is serving.
     ```
     The check reads the server's own TLS settings, flags included, and verifies the server against the certificate it serves. With mTLS, set `CHATCLI_TLS_CLIENT_CERT` and `CHATCLI_TLS_CLIENT_KEY` in the pod.
+  </Step>
+  <Step title="The key exchange is post-quantum">
+    ```bash
+    kubectl -n chatcli exec deploy/chatcli -- chatcli healthcheck -show-tls
+    # TLS: TLS 1.3, key exchange X25519MLKEM768 (post-quantum hybrid), cipher TLS_AES_128_GCM_SHA256
+    ```
+    `-show-tls` prints the negotiated TLS version, the key exchange group and the cipher suite. With `tlsPostQuantum: cnsa` the group is `SecP384r1MLKEM1024`.
   </Step>
   <Step title="Calls without a credential are refused">
     ```bash
@@ -431,6 +482,7 @@ These gaps exist in current releases. Cover each one with the mitigation next to
 | Credential chosen: JWT or mTLS for people, shared token only for machines | |
 | JWT `iss` and `aud` configured, tokens short-lived | |
 | TLS on, certificate covering the dialed name, renewal handled | |
+| Key exchange confirmed post-quantum with `chatcli healthcheck -show-tls`; `tlsPostQuantum` strict mode decided | |
 | mTLS client CA separate from the server CA (if used) | |
 | Reflection off (`grpcReflection` / `enableReflection` false) | |
 | Audit log on a persistent volume, chain verified | |

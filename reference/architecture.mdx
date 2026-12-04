@@ -87,12 +87,12 @@ chatcli/
 |   +-- copilot/               # GitHub Copilot provider
 |-- models/                    # Structs: ToolDefinition, ToolCall, LLMResponse
 |-- server/                    # gRPC server (`chatcli server`)
-|   |-- server.go              # Listener, TLS 1.3, interceptor chain, keepalive, message limits
+|   |-- server.go              # Listener, TLS 1.3 with the post-quantum key exchange policy, interceptor chain, keepalive, message limits
 |   |-- bind_guard.go          # Refuses a reachable bind without a credential
-|   |-- auth.go, auth_jwt_config.go, auth_mtls.go  # Shared token, JWT (HS256/RS256), client-certificate identity
+|   |-- auth.go, auth_jwt_config.go, auth_mtls.go  # Shared token, JWT (ML-DSA-87, RS256, HS512, HS256), client-certificate identity
 |   |-- rate_limiter.go        # Per-subject token bucket
 |   |-- health_service.go      # Standard grpc.health.v1 service
-|   |-- audit.go               # Hash-chained JSONL audit log (CHATCLI_AUDIT_LOG_PATH)
+|   |-- audit.go               # SHA-512 hash-chained JSONL audit log (CHATCLI_AUDIT_LOG_PATH)
 |   |-- handler.go             # Main handler (Health, GetServerInfo, ...)
 |   |-- handler_session.go     # Prompt and session RPCs
 |   |-- llm_route.go           # Request routing: fallback chain, max_tokens, credential refresh, refusal retry, usage
@@ -113,7 +113,14 @@ chatcli/
 |   |-- channels/              # Notification channels
 |   +-- web/                   # Embedded web dashboard
 |-- deploy/helm/               # Helm charts: chatcli (server) and chatcli-operator
+|-- update/                    # Self-update: download, hybrid release signature and SHA-512 check, self-replace
 |-- pkg/                       # Importable leaf packages
+|   |-- atrest/                # Encryption at rest: AES-256-GCM, a key per payload (HKDF-SHA512), versioned format
+|   |-- pqtls/                 # Post-quantum TLS key exchange policy (CHATCLI_TLS_PQ), by scope
+|   |-- pqsign/                # Hybrid signatures: Ed25519 + ML-DSA-87, purpose-bound statement, key and signature formats
+|   |-- jwtkey/                # JWT key loading, signing and verification (ML-DSA-87, RS256, HS512, HS256)
+|   |-- auditchain/            # Hash-chained (SHA-512), multi-writer, rotating audit trail
+|   |-- workspacetrust/        # Workspace trust store and fingerprint (SHA-512)
 |   |-- knowledge/             # Graph of notes: typed directed links, backlinks, aliases, [[wikilink]] resolution, autolinked mentions
 |   +-- vault/                 # Obsidian vault writer: incremental, hand edits kept, owned files only, safe paths
 |-- proto/                     # Protobuf definitions
@@ -555,6 +562,41 @@ nudge() or ticker
 
 ---
 
+## Cryptographic Architecture
+
+Cryptography is not spread across the code base: each concern lives in one leaf package under `pkg/`, and the CLI, the server and the operator (a separate Go module) import the same package. A fix or an algorithm change lands in one place and reaches the three binaries.
+
+| Concern | Package | Algorithms | Consumers |
+| --- | --- | --- | --- |
+| Data at rest | `pkg/atrest` | AES-256-GCM, a key per payload derived with HKDF-SHA512; Argon2id + PBKDF2-HMAC-SHA512 for passphrases | every store under `~/.chatcli`, the server, gateway tenants |
+| TLS key exchange policy | `pkg/pqtls` | hybrid ML-KEM groups (`X25519MLKEM768`, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`), mode from `CHATCLI_TLS_PQ` | `server/`, `client/remote/`, `cmd/healthcheck.go`, `utils/` (outbound HTTP), `llm/bedrock/`, `operator/` |
+| Hybrid signatures | `pkg/pqsign` | Ed25519 + ML-DSA-87, both required, over a statement bound to a purpose and a key pair | `update/` (releases), `cli/plugins/` (plugins), `tools/releasesign` |
+| Server tokens | `pkg/jwtkey` | ML-DSA-87, RS256, HS512, HS256 | `server/` (verification), `cmd/jwt.go` (issuing), `operator/controllers/` (minting) |
+| Audit trail | `pkg/auditchain` | SHA-512 hash chain, multi-writer, rotation | `server/audit.go`, `cli/llm_audit.go` |
+| Workspace trust | `pkg/workspacetrust` | SHA-512 fingerprint of the covered files | `config/` (dotenv discovery), hooks, coder policy |
+
+The same rules shape all of them:
+
+- **Hybrid where public-key cryptography is involved.** A post-quantum algorithm is added beside the classical one and both must hold: the TLS groups combine a curve with ML-KEM, and a signature needs its Ed25519 and its ML-DSA-87 half.
+- **The configuration decides the algorithm, never the input.** A JWT is checked only against the keys of its own algorithm; a plugin pinned to a hybrid key is not accepted under a classical one; a signature for one purpose (`release-checksums`, `plugin`) does not verify for another.
+- **Policy by scope.** `pkg/pqtls` distinguishes connections between ChatCLI components (`Internal`) from connections to other services (`External`), so a strict mode can be enforced where both ends are ours without cutting off a provider that has not moved yet.
+- **Versioned formats, read forever.** Every on-disk and on-wire format carries its version (at-rest format 3, audit `chain_v` 3, recovery file 2, the hybrid signature block). Readers accept the earlier versions; writers emit the current one. Data moves forward when it is next written, and nothing is rewritten in a way that could strand it.
+- **Fail closed.** A value that does not parse, key material that does not load, or a damaged signature block is an error, never a fallback to something weaker.
+
+```text
+                 chatcli (CLI)        chatcli server        operator
+                      |                     |                   |
+   TLS (pkg/pqtls)    +------ hybrid ML-KEM key exchange -------+----> LLM providers, webhooks, SMTP
+   Tokens (pkg/jwtkey)        issue  -----> verify <----- mint
+   At rest (pkg/atrest)  seal/open     seal/open (per tenant)
+   Audit (pkg/auditchain)   append ----> one SHA-512 chain <---- append
+   Signatures (pkg/pqsign)  verify releases and plugins
+```
+
+[Post-Quantum Cryptography](/security/post-quantum) describes each of these from the user's side.
+
+---
+
 ## Main Components
 
 ### CLI and Modes
@@ -606,6 +648,7 @@ The orchestration system in `cli/agent/workers` manages 14 specialist agents run
 | **Kubernetes** | k8s.io/client-go |
 | **Operator** | controller-runtime (Kubebuilder) |
 | **Protobuf** | google.golang.org/protobuf |
+| **Cryptography** | Go standard library (`crypto/tls` with ML-KEM, `crypto/mldsa`, `crypto/hkdf`, `crypto/pbkdf2`, `crypto/aes`); `golang.org/x/crypto` (Argon2id) |
 
 ---
 
@@ -623,4 +666,6 @@ The orchestration system in `cli/agent/workers` manages 14 specialist agents run
 - **Type-ahead queue** -- Messages typed during processing are queued and drained automatically
 - **Workspace context injection** -- Bootstrap + memory automatically injected into every system prompt
 - **Unified system prompt with caching** -- Attached contexts (`/context attach`) flow through the system prompt via `SystemParts` with `CacheControl` hints, enabling provider-level prompt caching (Anthropic `cache_control: ephemeral`, OpenAI automatic caching, Google context caching)
+- **Versioned cryptographic formats** -- Every sealed payload, audit entry, signature and recovery file carries its format version; readers accept earlier versions and writers emit the current one, so an algorithm change never strands existing data
+- **Hybrid post-quantum signatures** -- Ed25519 and ML-DSA-87 over a purpose-bound statement, both required (`pkg/pqsign`), shared by releases and plugins
 - **Background memory extraction** -- Worker goroutine extracts and consolidates memories from the conversation without blocking the main flow

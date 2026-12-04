@@ -87,12 +87,12 @@ chatcli/
 |   +-- copilot/               # Provedor GitHub Copilot
 |-- models/                    # Structs: ToolDefinition, ToolCall, LLMResponse
 |-- server/                    # Servidor gRPC (`chatcli server`)
-|   |-- server.go              # Listener, TLS 1.3, cadeia de interceptors, keepalive, limites de mensagem
+|   |-- server.go              # Listener, TLS 1.3 com a política de troca de chaves pós-quântica, cadeia de interceptors, keepalive, limites de mensagem
 |   |-- bind_guard.go          # Recusa bind alcançável sem credencial
-|   |-- auth.go, auth_jwt_config.go, auth_mtls.go  # Token compartilhado, JWT (HS256/RS256), identidade por certificado de cliente
+|   |-- auth.go, auth_jwt_config.go, auth_mtls.go  # Token compartilhado, JWT (ML-DSA-87, RS256, HS512, HS256), identidade por certificado de cliente
 |   |-- rate_limiter.go        # Token bucket por sujeito autenticado
 |   |-- health_service.go      # Serviço padrão grpc.health.v1
-|   |-- audit.go               # Log de auditoria JSONL encadeado por hash (CHATCLI_AUDIT_LOG_PATH)
+|   |-- audit.go               # Log de auditoria JSONL encadeado por hash SHA-512 (CHATCLI_AUDIT_LOG_PATH)
 |   |-- handler.go             # Handler principal (Health, GetServerInfo, ...)
 |   |-- handler_session.go     # RPCs de prompt e sessão
 |   |-- llm_route.go           # Roteamento: fallback chain, max_tokens, refresh de credencial, retry de recusa, usage
@@ -113,7 +113,14 @@ chatcli/
 |   |-- channels/              # Canais de notificação
 |   +-- web/                   # Dashboard web embutido
 |-- deploy/helm/               # Charts Helm: chatcli (servidor) e chatcli-operator
+|-- update/                    # Auto-update: download, assinatura híbrida da release e conferência SHA-512, troca do binário
 |-- pkg/                       # Pacotes folha importáveis
+|   |-- atrest/                # Criptografia em repouso: AES-256-GCM, uma chave por payload (HKDF-SHA512), formato versionado
+|   |-- pqtls/                 # Política de troca de chaves pós-quântica do TLS (CHATCLI_TLS_PQ), por escopo
+|   |-- pqsign/                # Assinaturas híbridas: Ed25519 + ML-DSA-87, declaração atada à finalidade, formatos de chave e assinatura
+|   |-- jwtkey/                # Carga de chaves, assinatura e verificação de JWT (ML-DSA-87, RS256, HS512, HS256)
+|   |-- auditchain/            # Trilha de auditoria encadeada por hash (SHA-512), com vários escritores e rotação
+|   |-- workspacetrust/        # Store e fingerprint (SHA-512) da confiança de workspace
 |   |-- knowledge/             # Grafo de notas: links tipados e direcionados, backlinks, aliases, resolução de [[wikilinks]], menções autolinkadas
 |   +-- vault/                 # Escritor do vault do Obsidian: incremental, edições à mão preservadas, só arquivos próprios, caminhos seguros
 |-- proto/                     # Definições protobuf
@@ -558,6 +565,41 @@ nudge() ou ticker
 
 ---
 
+## Arquitetura criptográfica
+
+A criptografia não fica espalhada pelo código: cada preocupação mora em um pacote folha em `pkg/`, e a CLI, o servidor e o operator (um módulo Go separado) importam o mesmo pacote. Uma correção ou uma troca de algoritmo entra em um lugar só e chega aos três binários.
+
+| Preocupação | Pacote | Algoritmos | Quem usa |
+| --- | --- | --- | --- |
+| Dados em repouso | `pkg/atrest` | AES-256-GCM, uma chave por payload derivada com HKDF-SHA512; Argon2id + PBKDF2-HMAC-SHA512 para passphrases | todo store em `~/.chatcli`, o servidor, os tenants do gateway |
+| Política de troca de chaves do TLS | `pkg/pqtls` | grupos ML-KEM híbridos (`X25519MLKEM768`, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`), modo vindo de `CHATCLI_TLS_PQ` | `server/`, `client/remote/`, `cmd/healthcheck.go`, `utils/` (HTTP de saída), `llm/bedrock/`, `operator/` |
+| Assinaturas híbridas | `pkg/pqsign` | Ed25519 + ML-DSA-87, as duas obrigatórias, sobre uma declaração atada a uma finalidade e a um par de chaves | `update/` (releases), `cli/plugins/` (plugins), `tools/releasesign` |
+| Tokens do servidor | `pkg/jwtkey` | ML-DSA-87, RS256, HS512, HS256 | `server/` (verificação), `cmd/jwt.go` (emissão), `operator/controllers/` (emissão do operator) |
+| Trilha de auditoria | `pkg/auditchain` | cadeia de hashes SHA-512, vários escritores, rotação | `server/audit.go`, `cli/llm_audit.go` |
+| Confiança de workspace | `pkg/workspacetrust` | fingerprint SHA-512 dos arquivos cobertos | `config/` (descoberta do dotenv), hooks, política do coder |
+
+As mesmas regras moldam todos eles:
+
+- **Híbrido onde há criptografia de chave pública.** Um algoritmo pós-quântico entra ao lado do clássico e os dois precisam resistir: os grupos de TLS combinam uma curva com ML-KEM, e uma assinatura precisa da metade Ed25519 e da metade ML-DSA-87.
+- **A configuração decide o algoritmo, nunca a entrada.** Um JWT é conferido apenas contra as chaves do seu próprio algoritmo; um plugin fixado em uma chave híbrida não é aceito sob uma clássica; uma assinatura feita para uma finalidade (`release-checksums`, `plugin`) não verifica para outra.
+- **Política por escopo.** O `pkg/pqtls` distingue conexões entre componentes do ChatCLI (`Internal`) de conexões com outros serviços (`External`), de forma que um modo estrito pode ser exigido onde as duas pontas são nossas sem cortar um provedor que ainda não migrou.
+- **Formatos versionados, lidos para sempre.** Todo formato em disco e na rede carrega a sua versão (formato 3 em repouso, `chain_v` 3 na auditoria, arquivo de recuperação 2, o bloco de assinatura híbrida). Leitores aceitam as versões anteriores; escritores emitem a atual. O dado avança quando é gravado de novo, e nada é reescrito de um jeito que possa deixá-lo órfão.
+- **Falha fechado.** Um valor que não é reconhecido, material de chave que não carrega ou um bloco de assinatura danificado é erro, nunca queda para algo mais fraco.
+
+```text
+                 chatcli (CLI)        chatcli server        operator
+                      |                     |                   |
+   TLS (pkg/pqtls)    +----- troca de chaves ML-KEM híbrida ----+----> provedores de LLM, webhooks, SMTP
+   Tokens (pkg/jwtkey)        emite  -----> verifica <--- emite
+   Em repouso (pkg/atrest)  sela/abre    sela/abre (por tenant)
+   Auditoria (pkg/auditchain)  grava ---> uma cadeia SHA-512 <--- grava
+   Assinaturas (pkg/pqsign)  verifica releases e plugins
+```
+
+[Criptografia Pós-Quântica](/pt/security/post-quantum) descreve cada um deles do ponto de vista de quem usa.
+
+---
+
 ## Componentes principais
 
 ### CLI e Modos
@@ -609,6 +651,7 @@ O sistema de orquestração em `cli/agent/workers` gerencia 14 agents especialis
 | **Kubernetes** | k8s.io/client-go |
 | **Operator** | controller-runtime (Kubebuilder) |
 | **Protobuf** | google.golang.org/protobuf |
+| **Criptografia** | Biblioteca padrão do Go (`crypto/tls` com ML-KEM, `crypto/mldsa`, `crypto/hkdf`, `crypto/pbkdf2`, `crypto/aes`); `golang.org/x/crypto` (Argon2id) |
 
 ---
 
@@ -626,4 +669,6 @@ O sistema de orquestração em `cli/agent/workers` gerencia 14 agents especialis
 - **Type-ahead queue** -- Mensagens digitadas durante processamento são enfileiradas e drenadas automaticamente
 - **Workspace context injection** -- Bootstrap + memória injetados automaticamente em todo system prompt
 - **Context injection via system prompt** -- Contextos attached (`/context attach`) são injetados como `SystemParts` com `CacheControl` no modelo de mensagem, permitindo cache automático por provider (Anthropic `cache_control: ephemeral`, OpenAI prompt caching, Google context caching)
+- **Formatos criptográficos versionados** -- Todo payload selado, entrada de auditoria, assinatura e arquivo de recuperação carrega a versão do seu formato; leitores aceitam as versões anteriores e escritores emitem a atual, de forma que uma troca de algoritmo nunca deixa dados existentes órfãos
+- **Assinaturas híbridas pós-quânticas** -- Ed25519 e ML-DSA-87 sobre uma declaração atada à finalidade, as duas obrigatórias (`pkg/pqsign`), compartilhadas por releases e plugins
 - **Background memory extraction** -- Worker em goroutine extrai e consolida memórias da conversa sem bloquear o fluxo principal

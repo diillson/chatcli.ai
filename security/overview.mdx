@@ -1,7 +1,7 @@
 ---
 title: "Enterprise Security"
 sidebarTitle: "Security"
-description: "Defense-in-depth security architecture: JWT (RS256/HS256) + RBAC authentication, AES-256-GCM encryption, mutual TLS, SSRF prevention, rate limiting, Ed25519 plugin signing, command allowlist, structured audit logging, and more."
+description: "Defense-in-depth security architecture: JWT (ML-DSA-87, RS256, HS512/HS256) + RBAC authentication, AES-256-GCM encryption, mutual TLS with a hybrid post-quantum key exchange, SSRF prevention, rate limiting, hybrid Ed25519 + ML-DSA-87 plugin signing, command allowlist, structured audit logging, and more."
 icon: "shield-halved"
 ---
 
@@ -15,6 +15,10 @@ ChatCLI is built with a **defense-in-depth** security architecture. This page do
 **Upgrading from an earlier release?** This release hardens several defaults — workspace trust, gateway sender allowlists, signed webhooks, an unattended `ask`-denies default, per-principal sessions, admin-only remote `@coder`, a pinned operator Instance, and signed self-update. Some of these can change what an existing deployment does on first run. Read the **[Security hardening upgrade guide](/security/hardening-upgrade)** before you upgrade.
 </Info>
 
+<Info>
+**Post-quantum cryptography.** The hybrid TLS key exchange, the hybrid Ed25519 + ML-DSA-87 signatures on releases and plugins, ML-DSA-87 server tokens and the SHA-512 integrity hashes are described in one place, with what migrates on its own and what stays classical: **[Post-Quantum Cryptography](/security/post-quantum)**.
+</Info>
+
 ---
 
 ## Security Overview
@@ -23,7 +27,7 @@ The table below summarizes all active protections across every layer of the stac
 
 | Layer | Protection | Status |
 |-------|------------|--------|
-| **Authentication** | JWT with RS256 or HS256, algorithm fixed by configuration and never by the token | Active |
+| **Authentication** | JWT with ML-DSA-87 or RS256 (public keys), HS512 or HS256 (shared secret); the configured key material decides what is accepted, never the token | Active |
 | **Authentication** | JWT claim checks: expiry (required), not-before, issuer, audience | Active |
 | **Authentication** | Fixed 30-second clock-skew tolerance on JWT expiry and not-before | Active |
 | **Authentication** | Legacy bearer token with constant-time comparison (`crypto/subtle`) | Active |
@@ -35,8 +39,9 @@ The table below summarizes all active protections across every layer of the stac
 | **Authorization** | Per-principal sessions: each caller sees only its own; read-only never persists or deletes; old shared sessions are admin-only, with no automatic migration | Active |
 | **Encryption** | AES-256-GCM encryption for stored OAuth credentials | Active |
 | **Encryption** | Credential key in the OS keychain instead of a file (an existing key file is moved there) | Active |
-| **Encryption** | Encryption at rest for sessions, transcripts, prompt history, memory, contexts, attachments, archives, costs ([details](/security/encryption-at-rest)) | Active (CLI, Helm chart, operator) |
+| **Encryption** | Encryption at rest for sessions, transcripts, prompt history, memory, contexts, attachments, archives, costs: AES-256-GCM with a key per payload derived with HKDF-SHA512 ([details](/security/encryption-at-rest)) | Active (CLI, Helm chart, operator) |
 | **Transport** | TLS 1.3 for the gRPC server and the operator REST API | Opt-in |
+| **Transport** | Hybrid post-quantum key exchange (a classical curve with ML-KEM, FIPS 203) on every TLS connection whenever the other side supports one; `CHATCLI_TLS_PQ` decides what happens when it does not ([details](#post-quantum-key-exchange)) | Active |
 | **Transport** | The operator always dials ChatCLI servers over TLS 1.3; there is no plaintext mode | Active |
 | **Transport** | Mutual TLS: the server requires and verifies a client certificate, and identifies the caller by it (`CHATCLI_MTLS_ROLE`) | Opt-in |
 | **Keychain** | OS keychain integration (macOS Keychain, Linux secret-service, Windows Credential Manager) | Active where a keychain exists |
@@ -54,7 +59,7 @@ The table below summarizes all active protections across every layer of the stac
 | **Policies** | Word-boundary matching to prevent permission escalation | Active |
 | **Policies** | Unattended `ask` denies fail-safe when no human can approve (gateway, server pipeline, ACP/MCP without a dialog, `chatcli tool`, eval); opt in with `CHATCLI_POLICY_AUTOMODE` or `/policy mode auto` | Active |
 | **Policies** | Model-supplied `--allow-unsafe` / `--allow-sudo` are ignored; only the operator enables them via `CHATCLI_CODER_ALLOW_UNSAFE` / `CHATCLI_AGENT_ALLOW_SUDO` | Active |
-| **Plugins** | Ed25519 signature verification for plugin binaries | Active |
+| **Plugins** | Signature verification for plugin binaries: hybrid Ed25519 + ML-DSA-87 (FIPS 204), both required under a hybrid key; earlier Ed25519 keys and signatures keep working | Active |
 | **Plugins** | Signing toolchain (`chatcli plugin keygen`, `sign`, `verify`, `trust`), publisher trust on first use with pinning, managed keys | Active |
 | **Plugins** | Quarantine window for newly seen unsigned plugins | Opt-in |
 | **gRPC** | SSRF prevention with private IP blocking on provider URLs | Active |
@@ -63,10 +68,10 @@ The table below summarizes all active protections across every layer of the stac
 | **gRPC** | Maximum concurrent stream limits | Active |
 | **gRPC** | Input validation on every RPC, unary and streaming | Active |
 | **gRPC** | Reflection disabled by default (hides service schema) | Active |
-| **gRPC** | Fail-closed bind: refuses to serve an unauthenticated API on a reachable address (a shared token, a client CA, or an HS256 secret / RS256 public key that loads satisfies it) | Active |
+| **gRPC** | Fail-closed bind: refuses to serve an unauthenticated API on a reachable address (a shared token, a client CA, or a JWT shared secret / public key that loads satisfies it) | Active |
 | **gRPC** | JWT material that fails to load stops the server when it is the only credential, instead of leaving it open | Active |
 | **Audit** | Structured JSON audit logging, unary and streaming, naming the authenticated caller | Opt-in |
-| **Audit** | Hash-chained, tamper-evident trail with `/config security verify-audit` | Opt-in |
+| **Audit** | Hash-chained (SHA-512), tamper-evident trail with `/config security verify-audit` | Opt-in |
 | **Binaries** | `stty` resolved via `exec.LookPath` (prevents PATH injection) | Active |
 | **Containers** | Read-only filesystem, no-new-privileges, drop ALL capabilities | Active |
 | **Kubernetes** | Fail-closed API-key authentication for the operator REST API and dashboard (API keys only; no OIDC or SSO) | Active |
@@ -82,14 +87,14 @@ The table below summarizes all active protections across every layer of the stac
 | **Kubernetes** | NetworkPolicy templates in the server chart and the operator chart | Opt-in |
 | **Gateway** | Every chat adapter requires a sender allowlist and refuses to start without one (`CHATCLI_{TELEGRAM,SLACK,WHATSAPP,DISCORD}_ALLOWED_USERS`); `*` is an explicit public opt-in | Active |
 | **Gateway** | `/session` over chat is limited to allowlisted sender ids and is removed from the webhook entirely | Active |
-| **Webhook** | Signed inbound requests: `X-ChatCLI-Timestamp` (±5 min) + HMAC-SHA256 `X-ChatCLI-Signature`; the old `X-ChatCLI-Secret` header is rejected; timestamp/replay protected (401/409/429) | Active |
-| **Webhook** | Outbound callbacks carry the same signed headers, re-signed on every retry; the inbound secret is never sent; won't start without `CHATCLI_WEBHOOK_SECRET` | Active |
+| **Webhook** | Signed inbound requests: `X-ChatCLI-Timestamp` (±5 min) + HMAC-SHA256 `X-ChatCLI-Signature` or HMAC-SHA512 `X-ChatCLI-Signature-512` (a request carrying the latter is judged by it alone); the old `X-ChatCLI-Secret` header is rejected; timestamp/replay protected (401/409/429) | Active |
+| **Webhook** | Outbound callbacks carry the timestamp and both signature headers (`X-ChatCLI-Signature` and `X-ChatCLI-Signature-512`), re-signed on every retry; the inbound secret is never sent; won't start without `CHATCLI_WEBHOOK_SECRET` | Active |
 | **Webhook** | `image_url` / `audio_url` must be https and never resolve to private, loopback, link-local or metadata addresses | Active |
 | **Environment** | Secret redaction on the LLM path | Active |
 | **Prompt injection** | Monitored data in AIOps analysis prompts is wrapped in `<DATA>` delimiters and declared data, never instructions | Active |
 | **History** | Disable history recording for sensitive sessions | Opt-in |
 | **Session** | Configurable session TTL with automatic expiration | Active |
-| **Updates** | `chatcli update` and auto-update verify an Ed25519 signature over `checksums.txt` (`checksums.txt.sig`) against an embedded public key before the checksum; an unsigned release is refused (`go install` and Homebrew are unchanged) | Active |
+| **Updates** | `chatcli update` and auto-update verify a hybrid signature, Ed25519 and ML-DSA-87 (FIPS 204), both required, over `checksums-sha512.txt` (`checksums-sha512.txt.sig`) against the key pair embedded in the binary, then the SHA-512 of the download; a release with one valid half, the earlier Ed25519-only format or without those assets is refused. `checksums.txt` and `checksums.txt.sig` are still published for binaries released before this and for manual checks (`go install` and Homebrew are unchanged) | Active |
 | **Updates** | Embedded STT/TTS engines and models are verified against a pinned SHA-256 digest before extraction | Active |
 | **MCP** | `/mcp login` binds the token to the configured server URL; metadata naming another resource is refused and a credential for a different resource is not reused | Active |
 | **CI/CD** | govulncheck, gosec (SARIF report), Trivy gate, Dependabot, Cosign keyless signing of images and charts | Active |
@@ -111,16 +116,52 @@ The table below summarizes all active protections across every layer of the stac
 
 ### JWT Authentication (Recommended)
 
-The gRPC server verifies JWTs with configurable issuer, audience, and either a shared secret (HS256) or an RSA public key (RS256). JWTs carry a role claim that maps to an RBAC level.
+The gRPC server verifies JWTs with configurable issuer, audience, and either a shared secret (HS512 or HS256) or public keys (ML-DSA-87 or RSA). JWTs carry a role claim that maps to an RBAC level.
+
+| Material | Accepted algorithms |
+|---|---|
+| ML-DSA-87 public keys in `CHATCLI_JWT_PUBLIC_KEY` | `ML-DSA-87` (post-quantum, FIPS 204) |
+| RSA public keys in `CHATCLI_JWT_PUBLIC_KEY` | `RS256` |
+| Both kinds in the same file | both, each against its own keys (a migration window) |
+| Shared secret in `CHATCLI_JWT_SECRET` | `HS512` and `HS256` |
+
+Existing deployments are unchanged: RSA-only material still means RS256, and HS256 tokens keep verifying.
 
 <Tabs>
-  <Tab title="HS256 (shared secret)">
+  <Tab title="HS512 / HS256 (shared secret)">
     ```bash
     export CHATCLI_JWT_SECRET="your-256-bit-secret-key-here"
     export CHATCLI_JWT_ISSUER="chatcli-server"
     export CHATCLI_JWT_AUDIENCE="chatcli-api"
     chatcli server
     ```
+
+    `chatcli jwt sign` issues a token from the secret, read from the environment variable you name (never from a flag). HS512 is the default; `--alg HS256` selects the other:
+
+    ```bash
+    chatcli jwt sign --secret-env CHATCLI_JWT_SECRET --subject alice --role user
+    ```
+  </Tab>
+  <Tab title="ML-DSA-87 (post-quantum public key)">
+    ```bash
+    # writes jwt-signing.key (0600) and jwt-signing.pub (0644); refuses to overwrite an existing key
+    chatcli jwt keygen --output /etc/chatcli/jwt
+
+    export CHATCLI_JWT_PUBLIC_KEY=/etc/chatcli/jwt/jwt-signing.pub
+    export CHATCLI_JWT_ISSUER="chatcli-server"
+    export CHATCLI_JWT_AUDIENCE="chatcli-api"
+    chatcli server
+    ```
+
+    Issue tokens with the private key. The command prints the token on standard output and nothing else:
+
+    ```bash
+    chatcli jwt sign --key /etc/chatcli/jwt/jwt-signing.key \
+      --subject alice --role user --ttl 8h \
+      --issuer chatcli-server --audience chatcli-api
+    ```
+
+    `--role` is `viewer`, `user` or `admin`; `--ttl` defaults to `1h`, must be positive and is at most `2160h` (90 days); `--tenant` and `--email` are optional. Only ML-DSA-87 is accepted: an ML-DSA-44 or ML-DSA-65 key stops the server.
   </Tab>
   <Tab title="RS256 (RSA public key)">
     ```bash
@@ -131,16 +172,16 @@ The gRPC server verifies JWTs with configurable issuer, audience, and either a s
     chatcli server
     ```
 
-    PKIX (`PUBLIC KEY`), PKCS#1 (`RSA PUBLIC KEY`) and an X.509 `CERTIFICATE` are all accepted. Several keys in one bundle are all trusted, so a key rotation runs with the outgoing and incoming key valid at the same time instead of needing a cutover.
+    PKIX (`PUBLIC KEY`), PKCS#1 (`RSA PUBLIC KEY`) and an X.509 `CERTIFICATE` are all accepted. Several keys in one bundle are all trusted, so a key rotation runs with the outgoing and incoming key valid at the same time instead of needing a cutover. The same holds for a move to ML-DSA-87: with the RSA and the ML-DSA-87 public keys in one file, tokens of both kinds are accepted, each against its own keys.
   </Tab>
   <Tab title="Via Helm">
     ```yaml
     # values.yaml
     security:
-      jwtSecretRef:              # HS256
+      jwtSecretRef:              # HS512 and HS256
         name: chatcli-jwt
         key: secret
-      # …or RS256:
+      # …or public keys (RSA for RS256 and/or ML-DSA-87):
       # jwtPublicKeyRef:
       #   name: chatcli-jwt
       #   key: public.pem
@@ -151,10 +192,12 @@ The gRPC server verifies JWTs with configurable issuer, audience, and either a s
 </Tabs>
 
 <Warning>
-**The algorithm comes from configuration, never from the token.** A verifier that reads `alg` to decide how to check a signature is one an attacker chooses for: the RSA public key is public, so an HS256 token signed with that key as the HMAC secret would verify. ChatCLI configures exactly one algorithm and refuses any token declaring another — including `none`.
+**The algorithm comes from configuration, never from the token.** A verifier that reads `alg` to decide how to check a signature is one an attacker chooses for: the RSA public key is public, so an HS256 token signed with that key as the HMAC secret would verify. ChatCLI accepts only the algorithms of the key material you configured and refuses any token declaring another — including `none`. Public keys never verify HMAC tokens, and a shared secret never verifies signatures.
 
-Setting `CHATCLI_JWT_PUBLIC_KEY` selects RS256. Setting only `CHATCLI_JWT_SECRET` selects HS256, unless its value resolves to PEM key material, in which case it selects RS256 too. `/config server` prints which algorithm is in effect.
+Setting `CHATCLI_JWT_PUBLIC_KEY` selects the algorithms of the keys in it: RS256 for RSA keys, ML-DSA-87 for ML-DSA-87 keys. Setting only `CHATCLI_JWT_SECRET` selects HS512 and HS256, unless its value resolves to PEM key material, which is then read as public keys exactly as in `CHATCLI_JWT_PUBLIC_KEY`. `/config server` lists every algorithm the configured material accepts.
 </Warning>
+
+The operator mints HS256 tokens from `jwtSecretRef` by default; `spec.server.security.jwtAlgorithm: HS512` on the Instance changes that. Keep HS256 while the Instance runs an older server image. `jwtPublicKeyRef` may hold RSA and/or ML-DSA-87 public keys; with only public keys the operator cannot mint and needs `operatorTokenRef`.
 
 <Info>Issuer and audience are only checked when configured. Leaving them empty accepts any `iss` and `aud`, which means a token minted for a different service by the same issuer is accepted — set both wherever a signing key is shared.</Info>
 
@@ -245,9 +288,11 @@ Every store that embeds conversation content is sealed with AES-256-GCM before i
 
 **The key.** With `CHATCLI_ENCRYPTION_KEY` unset, the data key is derived (HKDF-SHA256, its own context) from the secret ChatCLI keeps in the OS keychain, the same secret that protects stored credentials, so one key protects everything while the two uses stay cryptographically separate. `CHATCLI_ENCRYPTION_KEY` takes precedence; `CHATCLI_ENCRYPTION_KEY=off` stops sealing new writes and still opens sealed files. `chatcli server` never creates a key on its own: on Kubernetes it reads it from a Secret the chart or the operator sets up ([details](/security/encryption-at-rest#kubernetes)).
 
-**Keep a recovery key.** The keychain key never leaves the machine on its own, so a lost or reset keychain means sealed data cannot be opened. `/config security recovery-key` prints it (interactive terminal only, never logged); `--save <file>` writes it sealed with a passphrase of at least 12 characters (Argon2id + AES-256-GCM) and `--restore <file>` brings it back on a new machine ([details](/security/encryption-at-rest#keep-a-recovery-key)).
+**Keep a recovery key.** The keychain key never leaves the machine on its own, so a lost or reset keychain means sealed data cannot be opened. `/config security recovery-key` prints it (interactive terminal only, never logged); `--save <file>` writes it sealed with a passphrase of at least 12 characters (Argon2id + PBKDF2-HMAC-SHA512 + AES-256-GCM) and `--restore <file>` brings it back on a new machine ([details](/security/encryption-at-rest#keep-a-recovery-key)).
 
-**Payloads are bound to their store.** A sealed file carries, as authenticated data, its relative store path and tenant slug: a session, memory or park file copied from one tenant's directory into another's (or renamed) does not open there. Secrets shorter than 32 bytes are treated as passphrases and stretched with Argon2id; a random key of at least 32 bytes keeps the direct derivation. Version-1 payloads keep loading and are rewritten as bound v2 by their next save or by `/config security reseal`.
+**Payloads are bound to their store.** A sealed file carries, as authenticated data, its relative store path and tenant slug: a session, memory or park file copied from one tenant's directory into another's (or renamed) does not open there. Secrets shorter than 32 bytes are treated as passphrases and stretched with Argon2id and PBKDF2-HMAC-SHA512, combined with HKDF-SHA512; a random key of at least 32 bytes keeps the direct derivation.
+
+**A key per payload (format version 3).** Each file and each journal line is sealed under its own key, derived with HKDF-SHA512 from the data key and a random 32-byte salt stored with the payload, which removes the limit one AES-GCM key has on random nonces. Payloads in formats 1 and 2 keep loading: with the default keychain key a background pass rewrites them once, and with a key from `CHATCLI_ENCRYPTION_KEY` they move forward on their next save or by `/config security reseal`. A ChatCLI from before format 3 cannot open what this one writes ([details](/security/encryption-at-rest#from-an-earlier-encrypted-format)).
 
 The conversation hub database (SQLite) and the scheduler and reflexion queues are not sealed yet; keep them on an encrypted volume.
 
@@ -265,11 +310,13 @@ The conversation hub database (SQLite) and the scheduler and reflexion queues ar
 2. Run `/config security reseal`: every store under the state root (sessions, transcripts, memory, contexts, CCR, costs, attachments, park snapshots, the prompt history, per tenant under the gateway) is rewritten with the current key. With encryption off, the same command writes the stores back in plaintext.
 3. Unset `CHATCLI_ENCRYPTION_KEY_PREVIOUS`.
 
-`/config security` shows whether encryption is on and where the key comes from, the key fingerprint, whether every store is sealed, how many retired keys are configured and what the seal covers.
+`/config security` shows whether encryption is on and where the key comes from, the key fingerprint, whether every store is sealed, how many retired keys are configured, what the seal covers and the algorithms in use.
 
 #### Tamper-evident audit trail
 
-Every line of the audit trail (`CHATCLI_AUDIT_LOG_PATH`) carries `seq`, `prev_hash`, `chain_v` and `hash` — `hash = SHA-256(prev_hash ‖ canonical sorted-key JSON of the entry)`, a form independent of which process wrote it. An edited, removed or reordered line breaks the chain from that point on. Several writers share one file safely: every append takes an exclusive file lock, re-reads the tail when the file changed under it (another writer appended, or the file rotated) and only then links the new line — the REPL, a gateway daemon and the gRPC server (`kind: "grpc"`) form one chain. The file rotates at 64 MiB; the first line of the new file names the file it continues (`rotated_from`) and links to its last hash, so verification follows the boundary, and the retention pass removes rotated files past the session window (the live file is never touched). Under a key from `CHATCLI_ENCRYPTION_KEY` every line is sealed on disk (`enc:` prefix) and opened transparently on verify; with the default keychain key the trail stays plaintext, because it is a file operators ship to a log pipeline. A torn last line (a crash mid-write) is reported as such, never as tampering, and the next entry continues from the last complete line. `/config security verify-audit [path]` re-hashes the trail and reports the first broken line, the sealed count, the rotation origin, a torn tail and the rotated siblings; trails written before the shared chain still verify with their original hash.
+Every line of the audit trail (`CHATCLI_AUDIT_LOG_PATH`) carries `seq`, `prev_hash`, `chain_v` and `hash` — `hash = SHA-512(prev_hash ‖ canonical sorted-key JSON of the entry)` (`chain_v: 3`), a form independent of which process wrote it. An edited, removed or reordered line breaks the chain from that point on. Several writers share one file safely: every append takes an exclusive file lock, re-reads the tail when the file changed under it (another writer appended, or the file rotated) and only then links the new line — the REPL, a gateway daemon and the gRPC server (`kind: "grpc"`) form one chain. The file rotates at 64 MiB; the first line of the new file names the file it continues (`rotated_from`) and links to its last hash, so verification follows the boundary, and the retention pass removes rotated files past the session window (the live file is never touched). Under a key from `CHATCLI_ENCRYPTION_KEY` every line is sealed on disk (`enc:` prefix) and opened transparently on verify; with the default keychain key the trail stays plaintext, because it is a file operators ship to a log pipeline. A torn last line (a crash mid-write) is reported as such, never as tampering, and the next entry continues from the last complete line. `/config security verify-audit [path]` re-hashes the trail and reports the first broken line, the sealed count, the rotation origin, a torn tail and the rotated siblings; trails written before the shared chain still verify with their original hash.
+
+Entries written with SHA-256 by earlier versions keep verifying: a trail moves to SHA-512 at the first entry a current version appends, and nothing is rewritten. `verify-audit` reports how many entries use each hash and warns when an older ChatCLI is still appending to the trail. A trail written by this version cannot be verified by an older ChatCLI.
 
 ### TLS 1.3 Transport Security
 
@@ -313,6 +360,30 @@ Every line of the audit trail (`CHATCLI_AUDIT_LOG_PATH`) carries `seq`, `prev_ha
 </Tabs>
 
 <Info>If TLS certificate loading fails, the error is written to both **stderr** and the structured log, including the cert and key paths. In containers, this ensures the error is visible via `kubectl logs` even if the structured logger cannot flush before the crash.</Info>
+
+#### Post-quantum key exchange
+
+Every TLS connection ChatCLI makes or accepts negotiates a hybrid key exchange (a classical curve with ML-KEM, FIPS 203) whenever the other side supports one. `CHATCLI_TLS_PQ`, read by the CLI, the server and the operator, decides what happens when it does not:
+
+| Value | Between ChatCLI components (client, server, operator, health probe) | To other services (LLM providers, webhooks, SMTP) |
+|---|---|---|
+| `prefer` (default) | hybrid when available, classical otherwise | hybrid when available, classical otherwise |
+| `require` | classical key exchange refused | as `prefer` |
+| `cnsa` | only `SecP384r1MLKEM1024` (ML-KEM-1024 with P-384, the CNSA 2.0 parameter set) | as `prefer` |
+| `require-all` | as `require` | classical key exchange refused |
+| `cnsa-all` | as `cnsa` | classical key exchange refused |
+
+- **Kubernetes:** `security.tlsPostQuantum` in both Helm charts (`chatcli` and `chatcli-operator`), and `spec.server.security.tlsPostQuantum` on an Instance.
+- **One end is enough.** A `cnsa` server and a default client negotiate ML-KEM-1024, and the reverse, so a strict mode can be rolled out one side at a time. It applies to whatever terminates TLS: an ingress, mesh sidecar or load balancer in front of the server must support those groups.
+- **A strict mode (anything but `prefer`) has no plaintext between ChatCLI components.** The server refuses to start without a certificate, the operator refuses to start unless its REST API has TLS (`security.apiTLS.*`), a client refuses `CHATCLI_ALLOW_INSECURE=true`, and the health probe refuses to run without a server certificate. Strict modes imply TLS 1.3.
+- **An invalid value** is an error at server and operator startup; in the CLI it is reported on screen and the strictest mode applies.
+- **Checking it:** `/config security` shows the mode in effect, and `chatcli healthcheck -show-tls` prints the negotiated TLS version, key exchange group and cipher suite:
+
+  ```text
+  TLS: TLS 1.3, key exchange X25519MLKEM768 (post-quantum hybrid), cipher TLS_AES_128_GCM_SHA256
+  ```
+
+<Note>Certificates are still signed with classical algorithms, because public CAs do not issue post-quantum certificates yet. That protects against impersonation today; the hybrid key exchange is what protects recorded traffic against later decryption. The TLS 1.3 record cipher is chosen by the Go TLS stack and cannot be pinned. See [Post-Quantum Cryptography](/security/post-quantum).</Note>
 
 ### Secret Redaction on the LLM Path
 
@@ -577,9 +648,9 @@ The `stty` binary (used to restore the terminal) is resolved **once** at startup
 
 ## Plugin Security
 
-### Ed25519 Signature Verification
+### Hybrid Signature Verification
 
-Plugin binaries are verified with **Ed25519 signatures**. A plugin is signed with the publisher's private key; a machine trusts the matching public key through a decision made outside the plugin bundle — a fingerprint confirmed once at install (and pinned to that plugin), a key the administrator placed in the managed directory, or this machine's own key for plugins built here from source. The key that ships beside a plugin is never trusted on its own. The full user flow is in [Signature Verification](/extensions/plugin-system#signature-verification).
+Plugin binaries are verified with **hybrid signatures: Ed25519 and ML-DSA-87 (FIPS 204), both required** under a hybrid key. Keys and signatures in the earlier Ed25519-only format keep working. A plugin is signed with the publisher's private key; a machine trusts the matching public key through a decision made outside the plugin bundle — a fingerprint confirmed once at install (and pinned to that plugin), a key the administrator placed in the managed directory, or this machine's own key for plugins built here from source. The key that ships beside a plugin is never trusted on its own. The full user flow is in [Signature Verification](/extensions/plugin-system#signature-verification).
 
 <Steps>
   <Step title="Generate a signing key pair">
@@ -588,7 +659,11 @@ Plugin binaries are verified with **Ed25519 signatures**. A plugin is signed wit
     # writes plugin-signing.key (0600) and plugin-signing.pub (0644)
     ```
 
-    Keygen refuses to overwrite an existing private key: regenerating over one silently invalidates every signature made with it.
+    The key is hybrid (Ed25519 + ML-DSA-87). Keygen refuses to overwrite an existing private key: regenerating over one silently invalidates every signature made with it. To move an existing Ed25519 key to hybrid, add the ML-DSA-87 half and keep the Ed25519 key:
+
+    ```bash
+    chatcli plugin keygen --upgrade --output ~/.chatcli/plugin-keys/
+    ```
   </Step>
   <Step title="Sign the plugin">
     ```bash
@@ -597,6 +672,8 @@ Plugin binaries are verified with **Ed25519 signatures**. A plugin is signed wit
       --key ~/.chatcli/plugin-keys/plugin-signing.key
     # writes ./my-plugin.sig
     ```
+
+    With a hybrid key, the first line of the signature file is still the Ed25519 signature, so the plugin installs on older ChatCLI versions, followed by the hybrid block. With a classical key, `sign` writes the earlier format only and prints a note on how to upgrade.
   </Step>
   <Step title="Choose how machines trust the key">
     Ship the public key beside the plugin as `my-plugin.pub` and announce its fingerprint (`keygen` prints it): installs confirm it once and pin it. For a fleet, place the key in the managed directory (`/etc/chatcli/trusted-keys/`, or `%ProgramData%\chatcli\trusted-keys\`). To trust it on one machine by hand:
@@ -609,7 +686,7 @@ Plugin binaries are verified with **Ed25519 signatures**. A plugin is signed wit
   <Step title="Distribute and check">
     ```text
     my-plugin          # plugin binary
-    my-plugin.sig      # Ed25519 signature
+    my-plugin.sig      # signature (Ed25519 line, then the hybrid block)
     my-plugin.pub      # publisher key (confirmed by fingerprint, never trusted on its own)
     ```
 
@@ -617,11 +694,18 @@ Plugin binaries are verified with **Ed25519 signatures**. A plugin is signed wit
     chatcli plugin verify --binary ./my-plugin
     ```
 
-    Verify reports which of three things is wrong — no signature, no trusted key to check it against, or a signature that does not match — because they call for different fixes. ChatCLI runs the same check whenever it loads the plugins directory.
+    Verify reports which of three things is wrong — no signature, no trusted key to check it against, or a signature that does not match — because they call for different fixes. It also says whether the plugin is signed hybrid or with Ed25519 alone, and `chatcli plugin trust list` says the same of each key. ChatCLI runs the same check whenever it loads the plugins directory.
   </Step>
 </Steps>
 
-<Note>The signature is **detached**, in a `.sig` file next to the binary, and covers the binary's SHA-256. There is no plugin manifest: replacing the binary breaks the signature, which is what matters. The plugins directory and `~/.chatcli/trusted-keys/` are created `0700`; the private key is written `0600`, the public key and the `.sig` `0644`.</Note>
+Verification follows the trusted key:
+
+- **A hybrid key accepts only a hybrid signature**, with both halves. Stripping the ML-DSA-87 half, or presenting the earlier format, does not verify. A damaged hybrid block is an error, never a fallback to Ed25519.
+- **Fingerprints** tell the two apart: a classical key reads `SHA256:…`, a hybrid key `SHA512:…`.
+- **A publisher that upgraded.** An install that pinned the publisher's earlier fingerprint accepts the hybrid successor without asking, because the Ed25519 key it already knows vouches for the pair. The pin moves to the hybrid fingerprint and never goes back: a plugin pinned to a hybrid key is not accepted under the earlier key. The publisher's other plugins keep loading under the classical key until they are updated.
+- **This machine's own key** (plugins built from source) is upgraded automatically on its next use.
+
+<Note>The signature is **detached**, in a `.sig` file next to the binary, and covers the whole binary: the Ed25519 first line signs its SHA-256, and the hybrid block signs a statement over its SHA-512. There is no plugin manifest: replacing the binary breaks the signature, which is what matters. The plugins directory and `~/.chatcli/trusted-keys/` are created `0700`; the private key is written `0600`, the public key and the `.sig` `0644`.</Note>
 
 ### What happens to an unsigned plugin
 
@@ -757,6 +841,7 @@ Example audit log entry:
   "result": "success",
   "duration": "12.4ms",
   "seq": 418,
+  "chain_v": 3,
   "prev_hash": "…",
   "hash": "…"
 }
@@ -794,7 +879,7 @@ export CHATCLI_BIND_ADDRESS=0.0.0.0
 
 <Tip>In Kubernetes, the bind address is automatically set to `0.0.0.0` — no manual configuration required. The server detects the environment via the `KUBERNETES_SERVICE_HOST` variable.</Tip>
 
-<Warning>A reachable bind is fail-closed: with no credential configured the server refuses to start instead of admitting every caller as an administrator. Any one of these satisfies the guard, mirroring what the auth interceptor and the TLS listener actually enforce: `CHATCLI_SERVER_TOKEN`, `CHATCLI_JWT_SECRET` (HS256), `CHATCLI_JWT_PUBLIC_KEY` (RS256) or `CHATCLI_SERVER_TLS_CLIENT_CA` (mTLS). JWT material counts only if it loads: when it is the only credential and fails to load, the server refuses to start; next to a token or a client CA, a broken key refuses only JWT callers.</Warning>
+<Warning>A reachable bind is fail-closed: with no credential configured the server refuses to start instead of admitting every caller as an administrator. Any one of these satisfies the guard, mirroring what the auth interceptor and the TLS listener actually enforce: `CHATCLI_SERVER_TOKEN`, `CHATCLI_JWT_SECRET` (HS512/HS256), `CHATCLI_JWT_PUBLIC_KEY` (RS256 or ML-DSA-87) or `CHATCLI_SERVER_TLS_CLIENT_CA` (mTLS). JWT material counts only if it loads: when it is the only credential and fails to load, the server refuses to start; next to a token or a client CA, a broken key refuses only JWT callers.</Warning>
 
 ### Interceptor Chain
 
@@ -1088,7 +1173,7 @@ Dev mode changes only that: when no API key is loaded, the REST API admits every
 
 The operator has two TLS surfaces.
 
-**REST API and dashboard (port 8090).** HTTP by default; TLS 1.3 when both paths are set:
+**REST API and dashboard (port 8090).** HTTP by default; TLS 1.3 when both paths are set. Under a strict `CHATCLI_TLS_PQ` mode (`security.tlsPostQuantum` in the chart) the operator refuses to start unless they are:
 
 ```yaml
 # values.yaml (chatcli-operator chart)
@@ -1106,7 +1191,7 @@ extraVolumeMounts:
     readOnly: true
 ```
 
-**Operator to ChatCLI servers (gRPC).** The operator always dials TLS 1.3, so every Instance it should reach needs `spec.server.tls.enabled: true` with a `secretName` whose certificate is valid for `<instance>.<namespace>.svc.cluster.local`. The trust root is the `ca.crt` key of that Secret, else the system CAs. The credential it presents comes from the Instance (`spec.server.token`, `security.operatorTokenRef`, short-lived HS256 JWTs it mints from `security.jwtSecretRef`, or the client certificate in `security.operatorClientCertSecretName`). Operator-wide fallbacks, mounted the same way through `extraVolumes`:
+**Operator to ChatCLI servers (gRPC).** The operator always dials TLS 1.3, so every Instance it should reach needs `spec.server.tls.enabled: true` with a `secretName` whose certificate is valid for `<instance>.<namespace>.svc.cluster.local`. The trust root is the `ca.crt` key of that Secret, else the system CAs. The credential it presents comes from the Instance (`spec.server.token`, `security.operatorTokenRef`, short-lived JWTs it mints from `security.jwtSecretRef` (HS256 by default, HS512 with `spec.server.security.jwtAlgorithm`), or the client certificate in `security.operatorClientCertSecretName`). Operator-wide fallbacks, mounted the same way through `extraVolumes`:
 
 ```yaml
 security:
@@ -1146,7 +1231,7 @@ services:
 | `no-new-privileges` | Prevents child processes from gaining more privileges than the parent |
 | Resource limits | Prevents excessive CPU/memory consumption (DoS) |
 
-The server image is distroless (`gcr.io/distroless/static-debian13:nonroot`, UID `65532`) and carries a single binary, `chatcli`, which is also its `HEALTHCHECK` (`chatcli healthcheck`). The operator image is the same distroless base with a single binary, `manager`, as `65532`; SourceRepository clones run in-process (go-git), so it ships no git or ssh binaries.
+The server image is distroless (`gcr.io/distroless/static-debian13:nonroot`, UID `65532`) and carries a single binary, `chatcli`, which is also its `HEALTHCHECK` (`chatcli healthcheck`; `-show-tls` prints the negotiated TLS version, key exchange group and cipher suite). The operator image is the same distroless base with a single binary, `manager`, as `65532`; SourceRepository clones run in-process (go-git), so it ships no git or ssh binaries.
 
 ---
 
@@ -1274,8 +1359,8 @@ Complete reference of all security-related environment variables:
 
 | Variable | Description | Default |
 |----------|-------------|---------|
-| `CHATCLI_JWT_SECRET` | HS256 shared secret. A value that resolves to PEM key material selects RS256 instead. | `""` |
-| `CHATCLI_JWT_PUBLIC_KEY` | RSA public key (PEM, or a path to one). Setting it selects RS256. | `""` |
+| `CHATCLI_JWT_SECRET` | Shared secret; HS512 and HS256 tokens are accepted. A value that resolves to PEM key material is read as public keys instead, as in `CHATCLI_JWT_PUBLIC_KEY`. | `""` |
+| `CHATCLI_JWT_PUBLIC_KEY` | RSA and/or ML-DSA-87 public keys (PEM, or a path to one). RSA keys accept RS256, ML-DSA-87 keys accept `ML-DSA-87`. | `""` |
 | `CHATCLI_JWT_ISSUER` | Expected JWT `iss` claim. Empty skips the check. | `""` |
 | `CHATCLI_JWT_AUDIENCE` | Expected JWT `aud` claim. Empty skips the check. | `""` |
 | `CHATCLI_RATE_LIMIT_RPS` | Rate limit: sustained requests per second | `10` |
@@ -1297,6 +1382,7 @@ Complete reference of all security-related environment variables:
 | `CHATCLI_SERVER_TLS_KEY` | Server TLS key path | `""` |
 | `CHATCLI_SERVER_TLS_CLIENT_CA` | CA bundle client certificates are verified against; enables mutual TLS. Requires cert and key. | `""` |
 | `CHATCLI_MTLS_ROLE` | Role granted to a caller identified by its client certificate alone (no bearer token): `viewer`/`readonly`, `user`/`operator` or `admin`. An unrecognized value resolves to read-only. | `user` |
+| `CHATCLI_TLS_PQ` | Post-quantum TLS mode, read by the CLI, the server and the operator: `prefer`, `require`, `cnsa`, `require-all`, `cnsa-all` (see [Post-quantum key exchange](#post-quantum-key-exchange)). An invalid value is an error at server and operator startup; in the CLI the strictest mode applies. | `prefer` |
 
 ### Agent Security
 
@@ -1320,7 +1406,7 @@ Complete reference of all security-related environment variables:
 |----------|-------------|---------|
 | `CHATCLI_ALLOW_UNSIGNED_PLUGINS` | Allow unsigned tool and provider plugins to execute | `false` |
 | `CHATCLI_PLUGIN_QUARANTINE` | Hold newly seen unsigned plugins: a duration, `on` (24h), or `off` | `off` |
-| `CHATCLI_ALLOW_INSECURE` | Let `chatcli connect` dial a plaintext server when `--tls` is not given (read by the client only) | `false` |
+| `CHATCLI_ALLOW_INSECURE` | Let `chatcli connect` dial a plaintext server when `--tls` is not given (read by the client only); refused under a strict `CHATCLI_TLS_PQ` mode | `false` |
 | `CHATCLI_TLS_CLIENT_CERT` | Client certificate `chatcli connect --tls` presents for mTLS | `""` |
 | `CHATCLI_TLS_CLIENT_KEY` | Key of that client certificate | `""` |
 | `CHATCLI_ENCRYPTION_KEY` | Your own key for encryption at rest, in place of the OS keychain key used by default; `off` stops sealing new writes. On Kubernetes the chart or the operator provide it through a Secret ([details](/security/encryption-at-rest#kubernetes)) | `""` (keychain key) |
@@ -1336,7 +1422,7 @@ Complete reference of all security-related environment variables:
 | Variable | Description | Default |
 |----------|-------------|---------|
 | `CHATCLI_OPERATOR_DEV_MODE` | With no API keys loaded, admit every REST caller as admin (`true`, `TRUE`, `1` or `t`: boolean semantics, case-insensitive) | `false` |
-| `CHATCLI_AIOPS_TLS_CERT` | REST API / dashboard TLS certificate (TLS 1.3 when set with the key) | `""` |
+| `CHATCLI_AIOPS_TLS_CERT` | REST API / dashboard TLS certificate (TLS 1.3 when set with the key); required, with the key, under a strict `CHATCLI_TLS_PQ` mode | `""` |
 | `CHATCLI_AIOPS_TLS_KEY` | REST API / dashboard TLS key | `""` |
 | `CHATCLI_GRPC_TLS_CERT` | Client certificate the operator presents to servers whose Instance names none | `""` |
 | `CHATCLI_GRPC_TLS_KEY` | Key of that client certificate | `""` |
@@ -1371,6 +1457,8 @@ export CHATCLI_DISABLE_VERSION_CHECK=true
     export CHATCLI_JWT_AUDIENCE="chatcli-api"
     chatcli server
     ```
+
+    Issue HS512 tokens from the secret with `chatcli jwt sign --secret-env CHATCLI_JWT_SECRET`, or verify with public keys and issue ML-DSA-87 tokens (`chatcli jwt keygen`, `chatcli jwt sign --key`).
   </Step>
   <Step title="Enable TLS in production">
     ```bash
@@ -1378,6 +1466,8 @@ export CHATCLI_DISABLE_VERSION_CHECK=true
     ```
 
     Under the operator this is not optional: it dials every Instance over TLS, so set `spec.server.tls.enabled: true` with a Secret holding `tls.crt`, `tls.key` and `ca.crt`.
+
+    To refuse a classical key exchange between ChatCLI components, set `CHATCLI_TLS_PQ=require` (or `cnsa`) and confirm with `chatcli healthcheck -show-tls` ([Post-quantum key exchange](#post-quantum-key-exchange)).
   </Step>
   <Step title="Use strict agent security mode">
     ```bash
@@ -1490,6 +1580,9 @@ export CHATCLI_DISABLE_VERSION_CHECK=true
 ## Next Steps
 
 <CardGroup cols={2}>
+  <Card title="Post-Quantum Cryptography" icon="atom" href="/security/post-quantum">
+    The algorithms behind data, connections, releases, plugins and tokens.
+  </Card>
   <Card title="Coder Mode Governance" icon="shield-halved" href="/coder/coder-security">
     Policy rules to control what the Coder can execute.
   </Card>

@@ -592,6 +592,30 @@ Quick diagnosis: unresolved TLS inspection produces an **x509** error (`certific
 
 ---
 
+## Post-Quantum TLS
+
+Every TLS connection negotiates a hybrid key exchange (a classical curve with ML-KEM, FIPS 203) whenever the other side supports one. `CHATCLI_TLS_PQ` decides what happens when it does not. It is read by the CLI, the server and the operator. The full picture, limits included, is in [Post-quantum cryptography](/security/post-quantum).
+
+| Variable | Description | Default |
+| --- | --- | --- |
+| `CHATCLI_TLS_PQ` | Post-quantum key exchange policy: `prefer`, `require`, `cnsa`, `require-all` or `cnsa-all` (see the modes below). An invalid value is an error at server and operator startup; in the CLI it is reported on screen and the strictest mode applies. `/config security` shows the mode in effect. Kubernetes: `security.tlsPostQuantum` in both Helm charts (`chatcli` and `chatcli-operator`) and `spec.server.security.tlsPostQuantum` on an Instance. | `prefer` |
+
+| Value | Between ChatCLI components (client, server, operator, health probe) | To other services (LLM providers, webhooks, SMTP) |
+| --- | --- | --- |
+| `prefer` (default) | hybrid when available, classical otherwise | hybrid when available, classical otherwise |
+| `require` | classical key exchange refused | as `prefer` |
+| `cnsa` | only `SecP384r1MLKEM1024` (ML-KEM-1024 with P-384, the CNSA 2.0 parameter set) | as `prefer` |
+| `require-all` | as `require` | classical key exchange refused |
+| `cnsa-all` | as `cnsa` | classical key exchange refused |
+
+One end is enough: a `cnsa` server and a default client negotiate ML-KEM-1024, and the reverse, so a strict mode can be rolled out one side at a time. [`chatcli healthcheck -show-tls`](/reference/command-reference#subcommands) prints the negotiated TLS version, key exchange group and cipher suite.
+
+<Warning>
+A strict mode (anything but `prefer`) implies TLS 1.3 and leaves no plaintext between ChatCLI components: the server refuses to start without a certificate (`CHATCLI_SERVER_TLS_CERT` / `CHATCLI_SERVER_TLS_KEY`), the operator refuses to start unless its REST API has TLS (`CHATCLI_AIOPS_TLS_CERT` / `CHATCLI_AIOPS_TLS_KEY`), a client refuses `CHATCLI_ALLOW_INSECURE=true`, and the health probe refuses to run without a server certificate. It also applies to whatever terminates TLS: an ingress, mesh sidecar or load balancer in front of the server must support those groups.
+</Warning>
+
+---
+
 ## History Compaction and Payload Recovery
 
 Controls the `HistoryCompactor` (3-level pipeline: trim → summarize → emergency) and the reactive detection of corporate-proxy/gateway limits. The budget check weighs the **whole payload** — message text plus native tool-call arguments, image payloads and system-part excess — so tool- or vision-heavy histories trigger compaction before hitting a proxy cap. See [Context Recovery](/context/context-recovery).
@@ -817,8 +841,8 @@ Sanitizes **injected** prompt content — contexts attached via `/context attach
 
 | Variable | Description | Default |
 | --- | --- | --- |
-| `CHATCLI_JWT_SECRET` | HS256 shared secret the server verifies bearer JWTs with (tokens must carry `exp`). A value that resolves to PEM key material selects RS256 instead. If it looks like key material but cannot be loaded and JWT is the only credential, the server refuses to start; with a shared token or client certificates also configured it keeps serving and only JWT callers are refused. | `""` |
-| `CHATCLI_JWT_PUBLIC_KEY` | RSA public key (inline PEM, or a path to one) that selects RS256 and wins over `CHATCLI_JWT_SECRET`. A key that cannot be loaded follows the same fail-closed rule. | `""` |
+| `CHATCLI_JWT_SECRET` | Shared secret the server verifies bearer JWTs with; it accepts `HS512` and `HS256` tokens (tokens must carry `exp`). A value that resolves to PEM key material is read as public keys instead, as in `CHATCLI_JWT_PUBLIC_KEY`. If it looks like key material but cannot be loaded and JWT is the only credential, the server refuses to start; with a shared token or client certificates also configured it keeps serving and only JWT callers are refused. | `""` |
+| `CHATCLI_JWT_PUBLIC_KEY` | Public keys (inline PEM, or a path to a file of them) that verify signed JWTs and win over `CHATCLI_JWT_SECRET`: RSA keys accept `RS256`, ML-DSA-87 keys accept `ML-DSA-87` (post-quantum, FIPS 204), and a file with both kinds accepts both, each against its own keys. The configured material decides what is accepted, never the token: public keys never verify HMAC tokens. Only ML-DSA-87 is accepted, an ML-DSA-44 or ML-DSA-65 key stops the server. [`chatcli jwt keygen`](/reference/command-reference#subcommands) creates an ML-DSA-87 pair. A key that cannot be loaded follows the same fail-closed rule. See [Post-quantum cryptography](/security/post-quantum). | `""` |
 | `CHATCLI_JWT_ISSUER` | Expected JWT issuer claim | `""` |
 | `CHATCLI_JWT_AUDIENCE` | Expected JWT audience claim | `""` |
 | `CHATCLI_RATE_LIMIT_RPS` | Rate limit: sustained requests per second, per authenticated subject (JWT `sub`, `mtls:<name>`; every shared-token caller shares the one `legacy-token` bucket), else per peer address. Always on — values ≤ 0 keep the default. Exceeding it returns `ResourceExhausted` with `retry after N seconds` and a `retry-after` header (the refill time of one token, rounded up, at least 1), on unary calls and streams alike. | `10` |
@@ -829,7 +853,7 @@ Sanitizes **injected** prompt content — contexts attached via `/context attach
 | `CHATCLI_MAX_SEND_MSG_SIZE` | Maximum gRPC send message size (bytes) | `52428800` (50MB) |
 | `CHATCLI_MAX_CONCURRENT_STREAMS` | Maximum concurrent gRPC streams per connection | `100` |
 | `CHATCLI_BIND_ADDRESS` | Interface the gRPC listener binds to. Unset: `127.0.0.1`, or `0.0.0.0` when `KUBERNETES_SERVICE_HOST` is set (inside a pod). On any non-loopback bind the server refuses to start without a credential — `CHATCLI_SERVER_TOKEN`, `CHATCLI_JWT_SECRET`, `CHATCLI_JWT_PUBLIC_KEY` or `CHATCLI_SERVER_TLS_CLIENT_CA`. | `127.0.0.1` / `0.0.0.0` (K8s) |
-| `CHATCLI_AUDIT_LOG_PATH` | Path for the structured audit log file. Must be **absolute** — relative values are rejected with a logged error. Lines are hash-chained (`seq`, `prev_hash`, `hash`); `/config security verify-audit` checks the chain. | `""` |
+| `CHATCLI_AUDIT_LOG_PATH` | Path for the structured audit log file. Must be **absolute** — relative values are rejected with a logged error. Lines are chained with SHA-512 (`seq`, `prev_hash`, `hash`, `chain_v: 3`); entries earlier versions wrote with SHA-256 keep verifying and nothing is rewritten. `/config security verify-audit` checks the chain and reports how many entries use each hash. A trail written by this version cannot be verified by an older ChatCLI. | `""` |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | OpenTelemetry standard: base URL of an OTLP/HTTP collector; ChatCLI pushes its token, cache, compaction, embedding and cost counters as cumulative sums to `<base>/v1/metrics` (JSON encoding, no SDK). Off when unset. See [Server mode → OpenTelemetry export](/server/server-mode#opentelemetry-export-otlp). | `""` |
 | `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` | OpenTelemetry standard: full metrics URL, wins over the base endpoint. | derived |
 | `OTEL_EXPORTER_OTLP_HEADERS` | OpenTelemetry standard: `k=v,k2=v2` request headers (values URL-encoded), e.g. an `Authorization` token. | `""` |
@@ -874,10 +898,10 @@ Governance for what `@coder` runs and how it recovers — all apply to `/coder` 
 | --- | --- | --- |
 | `CHATCLI_ALLOW_UNSIGNED_PLUGINS` | Allow unsigned tool and provider plugins to execute | `false` |
 | `CHATCLI_PLUGIN_QUARANTINE` | Hold newly seen unsigned plugins before they can run: a duration, `on` (24h), or `off` | `off` |
-| `CHATCLI_ALLOW_INSECURE` | `chatcli connect` and the in-REPL `/connect` only: without `--tls`, `true` dials the server in plaintext; otherwise the client still dials TLS 1.3 with the system CAs. It has no effect on the server listener. | `false` |
+| `CHATCLI_ALLOW_INSECURE` | `chatcli connect` and the in-REPL `/connect` only: without `--tls`, `true` dials the server in plaintext; otherwise the client still dials TLS 1.3 with the system CAs. Refused when `CHATCLI_TLS_PQ` is a strict mode (anything but `prefer`). It has no effect on the server listener. | `false` |
 | `CHATCLI_TLS_CLIENT_CERT` | `chatcli connect` and `chatcli healthcheck`: client certificate presented for mTLS. `connect` reads it only together with `--tls` and has no flag; `healthcheck` also takes `-tls-client-cert` | `""` |
 | `CHATCLI_TLS_CLIENT_KEY` | `chatcli connect` and `chatcli healthcheck`: key of that client certificate; required when `CHATCLI_TLS_CLIENT_CERT` is set | `""` |
-| `CHATCLI_ENCRYPTION_KEY` | Your own key for encryption at rest, in place of the OS keychain key ChatCLI uses by default (servers, the gateway in production, CI, sharing stores between machines). `off` (or `none`, `disabled`, `false`, `0`) stops sealing new writes; sealed files still open. `chatcli server` seals with this variable or, on Kubernetes, with the key in `CHATCLI_ENCRYPTION_KEY_SECRET`. AES-256-GCM, HKDF; plaintext files are migrated in the background. See [Encryption at Rest](/security/encryption-at-rest). | `""` (keychain key) |
+| `CHATCLI_ENCRYPTION_KEY` | Your own key for encryption at rest, in place of the OS keychain key ChatCLI uses by default (servers, the gateway in production, CI, sharing stores between machines). `off` (or `none`, `disabled`, `false`, `0`) stops sealing new writes; sealed files still open. `chatcli server` seals with this variable or, on Kubernetes, with the key in `CHATCLI_ENCRYPTION_KEY_SECRET`. AES-256-GCM with a key per payload derived by HKDF-SHA512; a passphrase shorter than 32 characters is stretched with Argon2id and PBKDF2-HMAC-SHA512. Plaintext files are migrated in the background; stores sealed in an earlier format still open and, with a key from this variable, move to the current format as they are saved (`/config security reseal` rewrites the rest). See [Encryption at Rest](/security/encryption-at-rest). | `""` (keychain key) |
 | `CHATCLI_ENCRYPTION_KEY_PREVIOUS` | Comma-separated retired secrets that still open stores sealed before a key rotation; writes use the current key only. Run `/config security reseal` to migrate every store, then unset it. | `""` |
 | `CHATCLI_ENCRYPTION_KEY_SECRET` | `chatcli server` only: the name of a Secret in the pod's namespace holding the encryption-at-rest key (entry `encryption-key`), read when `CHATCLI_ENCRYPTION_KEY` is empty. Missing, the server creates it with a random key, unless its stores already hold encrypted data. Set by the Helm chart and the operator. See [Encryption at Rest](/security/encryption-at-rest#kubernetes). | `""` |
 | `CHATCLI_KEYCHAIN_BACKEND` | Where the secret behind credentials and encryption at rest lives: `auto` (the OS keychain where one exists, the file `~/.chatcli/.auth-key` otherwise; an existing default key file is moved into the keychain), `file`, `keychain`. On `auto` a test binary never touches the OS keychain; `keychain` forces it | `auto` |
@@ -907,9 +931,10 @@ The REST API and web dashboard authenticate with the `X-API-Key` header. Keys ar
 | `CHATCLI_OPERATOR_AIOPS_INSTANCE` | Pins the AIOps Instance the operator acts on, as `<namespace>/<name>` (Helm: `aiops.instance.namespace` + `aiops.instance.name`). **Required** to enable AIOps — empty leaves AIOps disabled, and alerts outside the pinned Instance's watch targets are discarded. | empty (AIOps off) |
 | `CHATCLI_OPERATOR_REMEDIATION_MODE` | Remediation posture: `observe` (never act), `approve` (default — act only when the ApprovalPolicy/decision engine allows; high-risk plans always wait for a human) or `auto` (legacy unattended behavior). Helm: `remediationMode`. | `approve` |
 | `CHATCLI_AIOPS_PORT` | Port of the REST API and web dashboard (served on every operator replica). Helm: `api.port`. | `8090` |
-| `CHATCLI_AIOPS_TLS_CERT` / `CHATCLI_AIOPS_TLS_KEY` | Paths, inside the operator container, of the certificate and key for the REST API and dashboard. With both set they serve HTTPS (TLS 1.3 minimum); otherwise plain HTTP. Mount the Secret with the chart's `extraVolumes`/`extraVolumeMounts`. Helm: `security.apiTLS.certFile` / `keyFile`. | `""` |
+| `CHATCLI_AIOPS_TLS_CERT` / `CHATCLI_AIOPS_TLS_KEY` | Paths, inside the operator container, of the certificate and key for the REST API and dashboard. With both set they serve HTTPS (TLS 1.3 minimum); otherwise plain HTTP, which a strict `CHATCLI_TLS_PQ` mode does not allow: the operator then refuses to start without them. Mount the Secret with the chart's `extraVolumes`/`extraVolumeMounts`. Helm: `security.apiTLS.certFile` / `keyFile`. | `""` |
 | `CHATCLI_GRPC_TLS_CERT` / `CHATCLI_GRPC_TLS_KEY` | Operator-wide client certificate and key the operator presents to Instances (mTLS) when an Instance sets no `spec.server.security.operatorClientCertSecretName`. Both are required together. Helm: `security.grpcTLS.certFile` / `keyFile`. | `""` |
 | `CHATCLI_GRPC_TLS_CA` | Operator-wide CA bundle used to verify the **server** certificate of an Instance whose `spec.server.tls.secretName` Secret has no `ca.crt` (a `ca.crt` in that Secret wins; with neither, the system CAs are used). Must be an **absolute** path. The operator always dials Instances over TLS 1.3 — see the [production setup cookbook](/cookbook/aiops-production-setup). Helm: `security.grpcTLS.caFile`. | `""` |
+| `CHATCLI_TLS_PQ` | Post-quantum key exchange policy of the operator's TLS connections (see [Post-Quantum TLS](#post-quantum-tls)). A value that does not parse stops the operator at startup, and a strict mode requires `CHATCLI_AIOPS_TLS_CERT` / `CHATCLI_AIOPS_TLS_KEY`. Helm: `security.tlsPostQuantum`. | `prefer` |
 | `CHATCLI_ALLOWED_RESOURCE_TYPES` | Extra resource kinds (comma-separated) the `ApplyManifest` remediation may create or update, added to the built-in list; other kinds are refused. Helm: `security.allowedResourceTypes`. | 16 built-in kinds (workloads, Service, ConfigMap, HPA, PDB, Ingress, Prometheus Operator and Istio kinds) |
 | `CHATCLI_CORS_ALLOWED_ORIGINS` | Origins allowed to call the operator REST API from a browser (comma-separated, or `*`). Helm: `security.corsAllowedOrigins` (list). | `""` (deny all) |
 | `CHATCLI_CORS_ORIGIN` | A single allowed origin, appended to `CHATCLI_CORS_ALLOWED_ORIGINS`. Helm: `security.corsOrigin`. | `""` |
@@ -950,7 +975,7 @@ Session cost accounting and spending limits — see [Cost Tracking](/providers/c
 | --- | --- | --- |
 | `CHATCLI_SERVER_PORT` | gRPC server port (flag `--port`) | `50051` |
 | `CHATCLI_SERVER_TOKEN` | Shared bearer token (flag `--token`); callers authenticated with it get the `admin` role. On a non-loopback bind a token, JWT material or a client CA is mandatory — see `CHATCLI_BIND_ADDRESS`. | -- |
-| `CHATCLI_SERVER_TLS_CERT` | TLS certificate path (flag `--tls-cert`); the server serves TLS 1.3 only. Needs `CHATCLI_SERVER_TLS_KEY`: one without the other stops the server at startup (`refusing to start a plaintext listener`) | -- |
+| `CHATCLI_SERVER_TLS_CERT` | TLS certificate path (flag `--tls-cert`); the server serves TLS 1.3 only. Needs `CHATCLI_SERVER_TLS_KEY`: one without the other stops the server at startup (`refusing to start a plaintext listener`). With a strict [`CHATCLI_TLS_PQ`](#post-quantum-tls) mode the server refuses to start without a certificate | -- |
 | `CHATCLI_SERVER_TLS_KEY` | TLS key path (flag `--tls-key`). Needs `CHATCLI_SERVER_TLS_CERT` | -- |
 
 `chatcli server` also answers the standard `grpc.health.v1.Health` service (no authentication) besides its own `Health` RPC, so kubelet gRPC probes (plaintext servers only — they cannot do TLS), [`chatcli healthcheck`](/server/server-mode#health-checks) and load balancers can check it. The security, JWT, metrics and bind variables are under [Server Security](#server-security) and [Metrics and Observability](#metrics-and-observability).
@@ -965,7 +990,7 @@ Session cost accounting and spending limits — see [Cost Tracking](/providers/c
 | `CHATCLI_REMOTE_TOKEN` | Bearer token (flag `--token`): the server's shared token or a JWT | -- |
 | `CHATCLI_CLIENT_API_KEY` | Your own LLM API key or OAuth token, forwarded to the server (flag `--llm-key`) | -- |
 
-TLS is chosen with `--tls` and `--ca-cert` (a CA file implies `--tls`); the mTLS client certificate comes only from `CHATCLI_TLS_CLIENT_CERT` / `CHATCLI_TLS_CLIENT_KEY`, and a plaintext server needs `CHATCLI_ALLOW_INSECURE=true` (see [Plugin and Auth Security](#plugin-and-auth-security)).
+TLS is chosen with `--tls` and `--ca-cert` (a CA file implies `--tls`); the mTLS client certificate comes only from `CHATCLI_TLS_CLIENT_CERT` / `CHATCLI_TLS_CLIENT_KEY`, and a plaintext server needs `CHATCLI_ALLOW_INSECURE=true` (see [Plugin and Auth Security](#plugin-and-auth-security)), which a strict [`CHATCLI_TLS_PQ`](#post-quantum-tls) mode refuses.
 
 ---
 
@@ -1015,7 +1040,7 @@ Bridge that exposes ChatCLI as a bot/service on messaging platforms. Started wit
 | --- | --- | --- |
 | `CHATCLI_WEBHOOK_ADDR` | Bind address of the generic webhook server (e.g. `:8083`). **Required** — the adapter only starts when set. | -- |
 | `CHATCLI_WEBHOOK_PATH` | Path that receives inbound POSTs. | `/inbound` |
-| `CHATCLI_WEBHOOK_SECRET` | HMAC-SHA256 signing secret for the webhook. **Required to start**: the adapter no longer starts without it. Inbound requests must carry `X-ChatCLI-Timestamp` (unix seconds, within ±5 min) and `X-ChatCLI-Signature: sha256=<hex HMAC-SHA256(secret, "<timestamp>.<raw body>")>`; a missing/wrong signature or stale timestamp is `401`, a replay in-window `409 replayed`. The legacy `X-ChatCLI-Secret` header is **no longer accepted**. Outgoing callbacks are signed with the same two headers over the body they send (re-signed on each retry); the inbound secret is never sent to the callback. See the [security hardening upgrade](/security/hardening-upgrade). | -- (required) |
+| `CHATCLI_WEBHOOK_SECRET` | HMAC signing secret for the webhook. **Required to start**: the adapter no longer starts without it. Inbound requests must carry `X-ChatCLI-Timestamp` (unix seconds, within ±5 min) and a signature: `X-ChatCLI-Signature-512: sha512=<hex HMAC-SHA512(secret, "<timestamp>.<raw body>")>` or `X-ChatCLI-Signature: sha256=<hex HMAC-SHA256(secret, "<timestamp>.<raw body>")>`. Either is accepted; a request that carries `X-ChatCLI-Signature-512` is judged by it alone, and `X-ChatCLI-Signature` may also carry a `sha512=` value. A missing/wrong signature or stale timestamp is `401`, a replay in-window `409 replayed` (a request cannot be replayed under the other algorithm either). The legacy `X-ChatCLI-Secret` header is **no longer accepted**. Outgoing callbacks carry the timestamp and both signature headers over the body they send (re-signed on each retry); the inbound secret is never sent to the callback. See the [security hardening upgrade](/security/hardening-upgrade). | -- (required) |
 | `CHATCLI_WEBHOOK_CALLBACK_URL` | URL the progress and the reply are POSTed to. Must be `https`, except a loopback host. Empty = requests are accepted (`202`) and run, but the replies are not delivered anywhere, and `@send webhook` fails. Each post carries `kind` (`thinking`, `progress`, `final`, `proactive`) and the signing headers; `final` and `proactive` are retried on transient failures with the same `X-ChatCLI-Delivery-ID`. | -- |
 
 ### Voice / transcription (audio on channels)
@@ -1260,6 +1285,9 @@ CHATCLI_ATTACH_AUTO_RAG=true       # /context attach auto-upgrades large context
 # CHATCLI_CA_BUNDLE=/etc/ssl/corp-ca-bundle.pem
 # CHATCLI_TLS_INSECURE_SKIP_VERIFY=true   # INSECURE — diagnosis only, never production
 
+# Post-quantum TLS: uncomment to refuse a classical key exchange between ChatCLI components
+# CHATCLI_TLS_PQ=require   # prefer (default) | require | cnsa | require-all | cnsa-all
+
 # Context window — uncomment if your gateway/agent's real window differs from the catalog
 # CHATCLI_CONTEXT_WINDOW=128000
 
@@ -1289,7 +1317,7 @@ CHATCLI_ATTACH_AUTO_RAG=true       # /context attach auto-upgrades large context
 # CHATCLI_WHATSAPP_VERIFY_TOKEN=my-verify
 # CHATCLI_WHATSAPP_ALLOWED_USERS=5511999999999 # required; or * for public
 # CHATCLI_WEBHOOK_ADDR=:8083
-# CHATCLI_WEBHOOK_SECRET=supersecret            # required; HMAC-SHA256 signing
+# CHATCLI_WEBHOOK_SECRET=supersecret            # required; HMAC signing (SHA-512 and SHA-256)
 # CHATCLI_WEBHOOK_CALLBACK_URL=https://myapp.example/callback  # https unless loopback
 
 # Conversation Hub (cross-channel continuity) — on by default

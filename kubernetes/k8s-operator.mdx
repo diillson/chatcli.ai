@@ -146,6 +146,7 @@ The operator pod is Ready once its `/readyz` (port 8081) answers. Until you crea
   | `security.devMode` | `false` | With no keys configured, admit every REST call as admin. Never in production |
   | `security.apiTLS.certFile` / `keyFile` | `""` | TLS 1.3 for the REST API and dashboard (paths inside the pod; mount them with `extraVolumes`) |
   | `security.grpcTLS.certFile` / `keyFile` / `caFile` | `""` | Operator-wide client certificate and trust root for dialing Instances. Per-Instance settings win |
+  | `security.tlsPostQuantum` | `""` (`prefer`) | Post-quantum key exchange policy of the operator's TLS (`CHATCLI_TLS_PQ`): `prefer`, `require`, `cnsa`, `require-all` or `cnsa-all`. Anything but `prefer` requires `security.apiTLS.*`: the operator refuses to start with a plaintext REST API (see [Post-quantum key exchange](#post-quantum-key-exchange)) |
   | `security.allowedResourceTypes` | `""` | Extra kinds `ApplyManifest` may create or update, added to the 16 built-in ones |
   | `security.allowedDiagnosticCommands` | `""` | Extra `ExecDiagnostic` commands (see [ExecDiagnostic Allowlist](#execdiagnostic-allowlist)) |
   | `security.logScrubPatterns` | `""` | Extra regexes scrubbed from logs before they reach the LLM |
@@ -387,8 +388,8 @@ The walkthrough creates an Instance named `chatcli` in the namespace `chatcli`. 
 | | `False` / `SecretNameMissing` | `tls.enabled: true` without `tls.secretName`. **The Deployment is not created** | Set `spec.server.tls.secretName`, or disable TLS (the operator then cannot reach the server) |
 | `AuthenticationConfigured` | `True` / `CredentialConfigured` | A credential is configured, or the server binds loopback | — |
 | | `False` / `CredentialMissing` | Reachable bind with no credential; the server would refuse to start. **The Deployment is not created** | Set `server.token`, `security.jwtSecretRef`, `security.jwtPublicKeyRef` or `tls.clientCASecretName` |
-| `OperatorCredentialConfigured` | `True` / `CredentialAvailable` | The message names what the operator presents (`spec.server.token`, `operatorTokenRef`, minted HS256 tokens, client certificate, or `none required`) | — |
-| | `False` / `CredentialMissing` | The server needs a credential the operator cannot present (RS256 key only, client CA only, or a credential set only through `extraEnv`). Informational: the Instance still provisions, but the AIOps RPCs will be refused | Set `security.operatorTokenRef` or `security.operatorClientCertSecretName` |
+| `OperatorCredentialConfigured` | `True` / `CredentialAvailable` | The message names what the operator presents (`spec.server.token`, `operatorTokenRef`, minted HS256 or HS512 tokens, client certificate, or `none required`) | — |
+| | `False` / `CredentialMissing` | The server needs a credential the operator cannot present (JWT public keys only, client CA only, or a credential set only through `extraEnv`). Informational: the Instance still provisions, but the AIOps RPCs will be refused | Set `security.operatorTokenRef` or `security.operatorClientCertSecretName` |
 | `Available` | `True` / `DeploymentReady` | All replicas ready | — |
 | | `False` / `DeploymentNotReady` | `N/M replicas ready` | Look at the pods (below) |
 | `ServerReachable` | `True` / `Serving` | The operator dialed the server over TLS, `Health` answered and `GetServerInfo` accepted its credential | — |
@@ -442,7 +443,7 @@ chatcli connect localhost:50051 --tls --ca-cert ca.crt --token "$TOKEN" -p "summ
 | `-p`, `--raw`, `--max-tokens` | — | One-shot prompt and output options |
 
 - **Client certificate (mTLS):** there is no flag. Set `CHATCLI_TLS_CLIENT_CERT` and `CHATCLI_TLS_CLIENT_KEY`; they are used only together with `--tls`.
-- **Plaintext:** without `--tls` the CLI still dials TLS with the system CAs unless `CHATCLI_ALLOW_INSECURE=true` is set. A plaintext server is only useful for local development; the operator cannot reach one.
+- **Plaintext:** without `--tls` the CLI still dials TLS with the system CAs unless `CHATCLI_ALLOW_INSECURE=true` is set. A plaintext server is only useful for local development; the operator cannot reach one. Under a strict `CHATCLI_TLS_PQ` mode (anything but `prefer`) the CLI refuses `CHATCLI_ALLOW_INSECURE=true`.
 - The full client reference is in [Remote Connect](/server/remote-connect).
 
 ### Exposing the server outside the cluster
@@ -451,6 +452,7 @@ The operator creates only the ClusterIP Service. To expose an Instance, add your
 
 - **L4 load balancer (for example an AWS NLB):** create a `Service` of type `LoadBalancer` selecting `app.kubernetes.io/name: chatcli` and `app.kubernetes.io/instance: chatcli`, port 50051 to `targetPort: grpc`, with TCP passthrough. TLS stays end to end, which is also the only way client certificates (mTLS) reach the server.
 - **ingress-nginx:** the backend speaks TLS, so use `nginx.ingress.kubernetes.io/backend-protocol: "GRPCS"`, or TLS passthrough (`nginx.ingress.kubernetes.io/ssl-passthrough: "true"`, which requires the controller flag `--enable-ssl-passthrough`). A terminating ingress cannot carry mTLS client certificates to the server.
+- **Strict post-quantum mode:** when the Instance sets `security.tlsPostQuantum` to anything but `prefer`, the policy applies to whatever terminates TLS. With passthrough that is the server itself; an ingress, mesh sidecar or load balancer that terminates TLS in front of it must support the hybrid ML-KEM groups the mode demands (see [Post-quantum key exchange](#post-quantum-key-exchange)).
 - Clients then connect with `chatcli connect chatcli.example.com:443 --tls --token "$TOKEN"` (add `--ca-cert` for a private CA).
 
 ## Dashboard and REST API
@@ -509,7 +511,7 @@ curl -s -H "X-API-Key: $KEY" http://127.0.0.1:8090/api/v1/incidents
 
 - **Publishing it:** put an Ingress in front of the Service at the **root path of a host of its own**. The page calls `/api/v1/...` with an absolute path, so a sub-path (`/chatcli`, with a rewrite or strip-path) loads the page and breaks every panel. Examples and controller notes: [Web Dashboard: Accessing and publishing](/kubernetes/aiops/web-dashboard#accessing-and-publishing-the-dashboard).
 - **Rate limits:** 30 requests per minute per client host for requests without a valid key (what bounds key guessing), 600 per minute per valid key. Exceeding them returns `429` with `Retry-After`.
-- **TLS:** set `security.apiTLS.certFile`/`keyFile` and mount the Secret with `extraVolumes`/`extraVolumeMounts`; the API then serves HTTPS with TLS 1.3 only.
+- **TLS:** set `security.apiTLS.certFile`/`keyFile` and mount the Secret with `extraVolumes`/`extraVolumeMounts`; the API then serves HTTPS with TLS 1.3 only. This is mandatory when the operator runs a strict `security.tlsPostQuantum` mode: it refuses to start with a plaintext REST API.
 - **Dev mode:** `security.devMode: true` (`CHATCLI_OPERATOR_DEV_MODE`, read as a boolean: `true`, `TRUE`, `1` or `t`) admits every call as admin **when no keys are configured**; the startup log reports the same mode the API applies. It exists for local experiments; never enable it on a shared cluster.
 - Endpoints, error codes and pagination: [REST API reference](/reference/api/overview). Dashboard tour: [Web Dashboard](/kubernetes/aiops/web-dashboard).
 
@@ -612,8 +614,8 @@ kubectl get approvalrequests -A     # ISSUE  PLAN  STATE  RULE  AGE
 | Option | Instance fields | What clients present | What the operator presents |
 |--------|-----------------|---------------------|----------------------------|
 | Shared token | `server.token` | `--token <token>` (role admin) | The same token |
-| JWT HS256 | `server.security.jwtSecretRef` (+ optional `jwtIssuer`, `jwtAudience`) | A JWT signed with the secret | Tokens it mints itself from the secret |
-| JWT RS256 | `server.security.jwtPublicKeyRef` + `operatorTokenRef` **or** `operatorClientCertSecretName` | A JWT from your identity provider | The token in `operatorTokenRef`, or its client certificate |
+| JWT, shared secret (HS256 or HS512) | `server.security.jwtSecretRef` (+ optional `jwtAlgorithm`, `jwtIssuer`, `jwtAudience`) | A JWT signed with the secret | Tokens it mints itself from the secret |
+| JWT, public keys (RS256 or ML-DSA-87) | `server.security.jwtPublicKeyRef` + `operatorTokenRef` **or** `operatorClientCertSecretName` | A JWT signed by your issuer: an identity provider (RS256) or `chatcli jwt sign` (ML-DSA-87) | The token in `operatorTokenRef`, or its client certificate |
 | mTLS | `server.tls.clientCASecretName` (+ `security.mtlsRole`) + `security.operatorClientCertSecretName` | A client certificate signed by the CA (`CHATCLI_TLS_CLIENT_CERT/KEY`) | Its client certificate |
 
 The operator picks its own credential in this order: `server.token`, then `security.operatorTokenRef`, then `security.jwtSecretRef` (minted tokens), then `security.operatorClientCertSecretName`. A client certificate, when configured, is presented on every connection on top of any bearer credential.
@@ -622,7 +624,7 @@ The operator picks its own credential in this order: `server.token`, then `secur
   <Accordion title="Shared token">
     The simplest option, used in the walkthrough. Every holder of the token is `admin` on the server (subject `legacy-token`), and all token callers share one rate-limit bucket. Rotate it by updating the Secret: the pods roll and the operator picks up the new value.
   </Accordion>
-  <Accordion title="JWT HS256 (the operator mints its tokens)">
+  <Accordion title="JWT with a shared secret, HS256 or HS512 (the operator mints its tokens)">
     ```bash
     kubectl -n chatcli create secret generic chatcli-jwt --from-literal=secret="$(openssl rand -hex 48)"
     ```
@@ -636,24 +638,37 @@ The operator picks its own credential in this order: `server.token`, then `secur
             key: secret
           jwtIssuer: "https://auth.example.com"   # optional: required iss
           jwtAudience: "chatcli"                  # optional: required aud
+          jwtAlgorithm: HS512                     # optional: what the operator mints (default HS256)
     ```
 
-    Tokens must carry `exp` (a token without it is rejected), are checked with 30 seconds of clock skew, and honor `nbf`; `iss` and `aud` are checked when configured. The `role` claim maps `admin` to admin, `operator` and `user` to user, `viewer` and `readonly` to read-only; no claim means user. The operator mints its own tokens (`sub: chatcli-operator`, `role: operator`, one hour, renewed after 45 minutes) stamped with `jwtIssuer` and `jwtAudience`. How to issue tokens for people: [Server Mode authentication](/server/server-mode#server-authentication).
+    Tokens must carry `exp` (a token without it is rejected), are checked with 30 seconds of clock skew, and honor `nbf`; `iss` and `aud` are checked when configured. The `role` claim maps `admin` to admin, `operator` and `user` to user, `viewer` and `readonly` to read-only; no claim means user. The operator mints its own tokens (`sub: chatcli-operator`, `role: operator`, one hour, renewed after 45 minutes) stamped with `jwtIssuer` and `jwtAudience`. The server accepts HS512 and HS256 tokens under the same secret; `jwtAlgorithm` selects what the operator mints, `HS256` (the default) or `HS512`. Keep `HS256` while the Instance runs an older server image. How to issue tokens for people: [Server Mode authentication](/server/server-mode#server-authentication).
   </Accordion>
-  <Accordion title="JWT RS256 (your identity provider signs)">
+  <Accordion title="JWT with public keys, RS256 or ML-DSA-87 (your issuer signs)">
     ```yaml
     spec:
       server:
         security:
-          jwtPublicKeyRef:            # PEM public key(s) the server verifies with
+          jwtPublicKeyRef:            # PEM public key(s) the server verifies with: RSA and/or ML-DSA-87
             name: chatcli-jwt-public
             key: public.pem
-          operatorTokenRef:           # a JWT your IdP issued for the operator
+          operatorTokenRef:           # a JWT your issuer signed for the operator
             name: chatcli-operator-jwt
             key: token
     ```
 
-    The operator cannot sign RS256 tokens, so it needs `operatorTokenRef` (or a client certificate). That token must carry `exp` like any other, so keep the Secret refreshed before it expires (for example with External Secrets); the operator reconnects when the Secret changes, without rolling the server pods.
+    The configured keys decide what the server accepts, never the token: RSA keys verify `RS256`, ML-DSA-87 keys (post-quantum, FIPS 204) verify `ML-DSA-87`, and one value may hold both kinds while you move from one issuer to the other, each token checked against the keys of its own algorithm. Only ML-DSA-87 is accepted: an ML-DSA-44 or ML-DSA-65 key stops the server.
+
+    For ML-DSA-87, `chatcli jwt keygen` creates the key pair and `chatcli jwt sign` issues the tokens (`--ttl` defaults to `1h` and goes up to `2160h`, 90 days):
+
+    ```bash
+    chatcli jwt keygen --output ./jwt     # jwt-signing.key (0600) and jwt-signing.pub
+    kubectl -n chatcli create secret generic chatcli-jwt-public \
+      --from-file=public.pem=./jwt/jwt-signing.pub
+    kubectl -n chatcli create secret generic chatcli-operator-jwt \
+      --from-literal=token="$(chatcli jwt sign --key ./jwt/jwt-signing.key --subject chatcli-operator --role operator --ttl 2160h)"
+    ```
+
+    The operator cannot sign with public keys, so it needs `operatorTokenRef` (or a client certificate). That token must carry `exp` like any other, so keep the Secret refreshed before it expires (for example with External Secrets); the operator reconnects when the Secret changes, without rolling the server pods.
   </Accordion>
   <Accordion title="mTLS (client certificates)">
     ```yaml
@@ -673,9 +688,9 @@ The operator picks its own credential in this order: `server.token`, then `secur
 </AccordionGroup>
 
 <Warning>
-**JWT fails closed.** When JWT material is configured but does not load (a public key that is not a valid RSA PEM, or a `CHATCLI_JWT_SECRET` that looks like key material but cannot be parsed):
+**JWT fails closed.** When JWT material is configured but does not load (a public key that is not a valid RSA or ML-DSA-87 PEM, or a `CHATCLI_JWT_SECRET` that looks like key material but cannot be parsed):
 
-- if JWT is the **only** credential, the server refuses to start (`refusing to start: CHATCLI_JWT_PUBLIC_KEY is set but no RSA public key could be loaded: ...`), and the pod crash-loops until the key is fixed;
+- if JWT is the **only** credential, the server refuses to start (`refusing to start: CHATCLI_JWT_PUBLIC_KEY is set but no RSA or ML-DSA-87 public key could be loaded: ...`), and the pod crash-loops until the key is fixed;
 - if a shared token or client CA is configured next to it, the server starts, the token and certificates keep working, and JWT callers are refused.
 
 It never falls back to serving without authentication.
@@ -720,17 +735,19 @@ Only `spec.provider` is required. The CRD schema is the only validation: there i
 
 | Field | Type | Server default | Description |
 |-------|------|----------------|-------------|
-| `jwtSecretRef` | `{name, key}` | — | HS256 secret → `CHATCLI_JWT_SECRET`; the operator mints its tokens from it |
-| `jwtPublicKeyRef` | `{name, key}` | — | RSA public key(s), PEM → `CHATCLI_JWT_PUBLIC_KEY` (RS256) |
+| `jwtSecretRef` | `{name, key}` | — | Shared secret → `CHATCLI_JWT_SECRET`; the server accepts HS512 and HS256 tokens signed with it, and the operator mints its tokens from it |
+| `jwtAlgorithm` | enum | `HS256` | `HS256` or `HS512`: the algorithm of the tokens the operator mints from `jwtSecretRef`. Keep `HS256` while the Instance runs an older server image |
+| `jwtPublicKeyRef` | `{name, key}` | — | RSA and/or ML-DSA-87 public key(s), PEM → `CHATCLI_JWT_PUBLIC_KEY` (RS256 for RSA keys, ML-DSA-87 for ML-DSA-87 keys). With only public keys the operator cannot mint and needs `operatorTokenRef` |
 | `jwtIssuer` / `jwtAudience` | string | — | Required `iss` / `aud` claims; stamped on minted tokens |
 | `operatorTokenRef` | `{name, key}` | — | Credential the operator presents (external JWT or dedicated token) |
 | `operatorClientCertSecretName` | string | — | TLS Secret (`tls.crt`, `tls.key`) the operator presents as client certificate |
 | `mtlsRole` | enum | `user` | `viewer`, `readonly`, `user`, `operator`, `admin` for certificate-only callers → `CHATCLI_MTLS_ROLE` |
+| `tlsPostQuantum` | enum | `prefer` | `prefer`, `require`, `cnsa`, `require-all` or `cnsa-all` → `CHATCLI_TLS_PQ`. Anything but `prefer` requires `tls.enabled` (see [Post-quantum key exchange](#post-quantum-key-exchange)) |
 | `rateLimitRps` / `rateLimitBurst` | int32 | `10` / `20` | Per-caller token bucket (keyed by authenticated subject) |
 | `maxRecvMsgSize` / `maxSendMsgSize` | int32 | 50 MB | gRPC message limits in bytes |
 | `maxConcurrentStreams` | int32 | `100` | Streams per connection |
 | `bindAddress` | string | every interface in a pod | `127.0.0.1` makes the server loopback-only (see above) |
-| `auditLogPath` | string | — | Hash-chained JSON-lines audit file. Must be absolute **and writable**: the root filesystem is read-only, so use a path under `/home/chatcli/.chatcli/` (emptyDir) or `/home/chatcli/.chatcli/sessions/` (the PVC) |
+| `auditLogPath` | string | — | Hash-chained (SHA-512) JSON-lines audit file. Must be absolute **and writable**: the root filesystem is read-only, so use a path under `/home/chatcli/.chatcli/` (emptyDir) or `/home/chatcli/.chatcli/sessions/` (the PVC) |
 | `debug` | bool | `false` | Verbose server logging |
 | `enableReflection` | bool | `false` | gRPC server reflection (`CHATCLI_GRPC_REFLECTION=true`). Debugging only |
 
@@ -873,7 +890,7 @@ Changes to the pod template itself (image, resources, env, scheduling) roll the 
 
 - [ ] The TLS certificate covers `<name>.<namespace>.svc.cluster.local` (plus the short names, and your external name if exposed), and the Secret has `ca.crt` for a private CA.
 - [ ] `TLSConfigured`, `AuthenticationConfigured`, `OperatorCredentialConfigured`, `Available` and `ServerReachable` are all `True`.
-- [ ] A credential per audience: a shared token only for automation you trust with admin, JWTs (HS256 or RS256) or mTLS for people.
+- [ ] A credential per audience: a shared token only for automation you trust with admin, JWTs (shared secret or public keys) or mTLS for people.
 - [ ] `spec.resources` requests and limits are set on every Instance.
 - [ ] Dashboard API keys live in `chatcli-operator-secrets`, one per team with the least role it needs, and `security.devMode` is off.
 - [ ] NetworkPolicies restrict the Instance and operator pods, including the plain-HTTP metrics ports.
@@ -889,6 +906,48 @@ Changes to the pod template itself (image, resources, env, scheduling) roll the 
 - **Operator RBAC.** The operator's ClusterRole is broad by necessity: full access to its 17 CRDs; Deployments, Services, ConfigMaps, ServiceAccounts and PVCs; read and write on Secrets cluster-wide (it reads referenced Secrets and executes `RotateSecret`); pods (including create, for chaos stress pods), pod eviction (`DrainNode` uses the Eviction API), logs, and core and `events.k8s.io` events; nodes (cordon/drain); create and update on every kind the `ApplyManifest` allowlist admits (workloads, Jobs, CronJobs, Services, ConfigMaps, HPAs, PDBs, Ingresses, and the Prometheus Operator and Istio kinds; rules for an API group that is not installed are inert), plus NetworkPolicies, for remediation; read-only ReplicaSets; leases for leader election.
 - **No runtime RBAC escalation.** The operator never creates or modifies ClusterRoles. It may only `bind` the pre-provisioned `chatcli-watcher` and `chatcli-role-{viewer,operator,admin,superadmin}` (restricted with `resourceNames`), so a compromised operator cannot bind a more privileged ClusterRole. The `chatcli-role-*` ClusterRoles are there for you to bind to people; the operator binds nothing to users.
 - **Remediation guardrails.** `ApplyManifest` only creates or updates the 16 allowed kinds (Deployment, StatefulSet, DaemonSet, Service, ConfigMap, HorizontalPodAutoscaler, PodDisruptionBudget, Ingress, CronJob, Job, ServiceMonitor, PrometheusRule, PodMonitor, ServiceEntry, VirtualService, DestinationRule; extend with `security.allowedResourceTypes`) in the Issue's namespace. The operator RBAC (chart and kustomize) grants create and update on each of them, the ServiceMonitor, PodMonitor, PrometheusRule, ServiceEntry, VirtualService and DestinationRule kinds included; a kind you add with `security.allowedResourceTypes` also needs a ClusterRole rule you add. ReplicaSet is not on the list: its Deployment owns it and would revert a direct write. `ExecDiagnostic` is limited to the allowlist. Logs pass through 18 scrub patterns (cloud and API keys, JWTs, bearer tokens, passwords, connection strings, private keys, IPv4 addresses, e-mail addresses, long base64/hex secrets) before they reach the LLM.
+
+### Post-quantum key exchange
+
+Every TLS connection of the operator and of an Instance negotiates a hybrid key exchange (a classical curve with ML-KEM, FIPS 203) whenever the other side supports one, with nothing to configure. `tlsPostQuantum` (`CHATCLI_TLS_PQ`) decides what happens when the other side does not:
+
+| Value | Between ChatCLI components (CLI, server, operator) | To other services (LLM providers, webhooks, SMTP) |
+|-------|-----------------------------------------------------|----------------------------------------------------|
+| `prefer` (default) | Hybrid when available, classical otherwise | Hybrid when available, classical otherwise |
+| `require` | Classical key exchange refused | As `prefer` |
+| `cnsa` | Only `SecP384r1MLKEM1024` (ML-KEM-1024 with P-384, the CNSA 2.0 parameter set) | As `prefer` |
+| `require-all` | As `require` | Classical key exchange refused |
+| `cnsa-all` | As `cnsa` | Classical key exchange refused |
+
+The server's policy is set per Instance and the operator's own on its chart:
+
+```yaml
+# Instance
+spec:
+  server:
+    tls:
+      enabled: true
+      secretName: chatcli-tls
+    security:
+      tlsPostQuantum: cnsa
+```
+
+```yaml
+# Operator chart values
+security:
+  tlsPostQuantum: cnsa
+  apiTLS:                                  # required by a strict mode
+    certFile: /etc/operator-tls/tls.crt    # mounted with extraVolumes / extraVolumeMounts
+    keyFile: /etc/operator-tls/tls.key
+```
+
+- **One end is enough.** A `cnsa` server and a default client negotiate ML-KEM-1024, and the reverse, so a strict mode can be rolled out one side at a time.
+- **A strict mode (anything but `prefer`) has no plaintext between ChatCLI components.** The server refuses to start without a certificate (`spec.server.tls`), the operator refuses to start unless its REST API has TLS (`security.apiTLS.*`, that is `CHATCLI_AIOPS_TLS_CERT` / `CHATCLI_AIOPS_TLS_KEY`), and a CLI refuses `CHATCLI_ALLOW_INSECURE=true`.
+- **It applies to whatever terminates TLS.** An ingress, mesh sidecar or load balancer in front of the server or of the dashboard must support those groups.
+- **An invalid value is an error** at server and operator startup.
+- **Certificates are still signed with classical algorithms**, since public CAs do not issue post-quantum certificates yet: they protect against impersonation today, and the hybrid key exchange is what protects recorded traffic against later decryption. A strict mode implies TLS 1.3.
+
+`chatcli healthcheck -show-tls` prints the negotiated TLS version, key exchange group and cipher suite, for example `TLS: TLS 1.3, key exchange X25519MLKEM768 (post-quantum hybrid), cipher TLS_AES_128_GCM_SHA256`. The full picture, signatures and data at rest included, is in [Post-quantum cryptography](/security/post-quantum).
 
 ### Credentials and rotation
 
@@ -1089,6 +1148,7 @@ All five conditions should read `True`. If `ServerReachable` still shows the `Fa
 | Coming from | What changes | What to do |
 |-------------|--------------|------------|
 | Any release before this one | AIOps now requires a **pinned Instance**, and remediation defaults to **`approve`** mode | Set `aiops.instance.namespace`/`name` (or `CHATCLI_OPERATOR_AIOPS_INSTANCE`) or AIOps stays off after the upgrade; choose `remediationMode` deliberately (`approve` holds high-risk actions for a human) |
+| Any release before this one | Encryption at rest writes format 3: still AES-256-GCM, with keys derived with HKDF-SHA512, one per file and per journal line. Stores sealed by earlier releases keep opening, and on a server nothing is rewritten unasked: they move forward as they are saved | Nothing for the upgrade. Mind a rollback: an older server cannot open what this one wrote (see [Encryption at Rest](/security/encryption-at-rest) and [Post-quantum cryptography](/security/post-quantum)) |
 | Before 1.199.0 | The `GITHUB_MODELS` provider was removed. CRDs from 1.199.0 reject it in `spec.fallback.providers[].name`, so after the CRD hook runs an Instance that lists it there fails its next write; CRDs that accept provider plugin names admit it again, and in `spec.provider` it was always accepted — but the server no longer has that provider | Move `spec.provider` and every fallback entry to another provider **before** upgrading |
 | Before 1.211.0 | The server gains `StreamAlerts` | Nothing: the bridge polls while an old pod answers and switches to the stream once it is gone (step 5 above) |
 | 1.211.x or earlier | The pod template gains the startup, readiness and liveness probes and the `chatcli.io/credentials-hash` annotation | Every Instance's pods roll once, even with `spec.image.tag` set; plan it like a server rollout |
@@ -1109,7 +1169,7 @@ Delete the Instances first, while the operator still runs: their finalizer (`pla
 | `ServerReachable=False`, `server info (credential check): rpc error: code = Unauthenticated desc = authentication failed` | The transport works, the operator's credential is refused: wrong token, JWT secret mismatch, `iss`/`aud` mismatch, expired `operatorTokenRef` | Check `OperatorCredentialConfigured` and the referenced Secret |
 | `Unauthenticated` `authentication failed` with a credential that works otherwise; the server log shows `auth failure rate limit exceeded` | Something on the same client host failed authentication more than 5 times in a minute (the server's failure limiter allows a burst of 5 per host, refilled at one every 12 seconds; only failed attempts count, valid credentials are never throttled) | Find the caller with the wrong or expired credential; the limiter recovers on its own |
 | `ServerReachable=False`, `reading secret "...": ...` or `key "..." not found in secret "..."` | A Secret the operator reads is missing or has another key | Create it or fix `key` |
-| `ServerReachable=False`, `... verifies RS256 tokens (jwtPublicKeyRef) and the operator has no credential to present` | RS256 without an operator credential | Set `operatorTokenRef` or `operatorClientCertSecretName` |
+| `ServerReachable=False`, `... verifies tokens with public keys (jwtPublicKeyRef) and the operator has no credential to present` | JWT public keys (RS256 or ML-DSA-87) without an operator credential | Set `operatorTokenRef` or `operatorClientCertSecretName` |
 | `ServerReachable=False` / `NotServing` | The server is shutting down | Transient during rollouts; otherwise read the server log |
 | `ServerReachable=False`, `ProbeFailed` with `DeadlineExceeded ... while waiting for connections to become ready`, `connection refused` or `i/o timeout`, while `Available=True` and `VERSION` already shows the new release | The probe ran while the pods were being replaced | Transient: a failed probe is retried after 30 seconds. To re-probe now: `kubectl annotate instance <name> -n <ns> chatcli.io/reprobe="$(date +%s)" --overwrite`. If it stays `False`, the new pods are not answering: read the server log |
 | Operator log `Server has no StreamAlerts RPC; polling GetAlerts` right after an upgrade | The WatcherBridge reached a server older than 1.211.0 (an old pod still running) | Nothing to do: it switches to the stream as soon as that pod is gone. If the log keeps repeating, the Instance still runs an old server: check `VERSION` and `spec.image.tag` |
@@ -1120,7 +1180,7 @@ Delete the Instances first, while the operator still runs: their finalizer (`pla
 | `AuthenticationConfigured=False` / `CredentialMissing`, no Deployment | No credential on a reachable bind | Set one of the fields the message lists |
 | `TLSConfigured=False` / `SecretNameMissing`, no Deployment | `tls.enabled` without `secretName` | Set `spec.server.tls.secretName` |
 | Pod log `refusing to serve an unauthenticated API on 0.0.0.0: ...` while `AuthenticationConfigured=True` | The token Secret or key does not exist (Secret refs are optional, so the pod started without it) | Create the Secret or fix the key; the new value rolls the pods |
-| Pod log `refusing to start: CHATCLI_JWT_PUBLIC_KEY is set but no RSA public key could be loaded` | JWT is the only credential and the key does not parse | Fix the PEM in the referenced Secret |
+| Pod log `refusing to start: CHATCLI_JWT_PUBLIC_KEY is set but no RSA or ML-DSA-87 public key could be loaded` | JWT is the only credential and the key does not parse | Fix the PEM in the referenced Secret |
 | Pod log `FATAL: TLS certificate load failed` / `FATAL: mTLS client CA load failed` | The TLS Secret lacks `tls.crt`/`tls.key`, or the client CA Secret lacks `ca.crt` | Fix the Secret keys |
 | Pod stuck `ContainerCreating`, event `MountVolume.SetUp failed ... secret "..." not found` | A mounted Secret (TLS, client CA, CA bundle) is missing | Create it |
 | Pods not Ready, probe `connection refused` on 9090 | The server exits before listening (see the refusals above) or is still starting | Read `kubectl logs --previous`; the startup probe allows 5 minutes |

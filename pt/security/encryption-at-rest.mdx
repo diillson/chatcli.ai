@@ -31,19 +31,32 @@ A criptografia em repouso protege os dados **em disco**. Um processo rodando com
 
 Cada conteúdo cifrado fica vinculado ao próprio caminho e ao tenant (dados autenticados), então um arquivo copiado para outro store ou outro tenant não abre lá.
 
+## Algoritmos
+
+Os dados cifrados são gravados no formato versão 3:
+
+| O quê | Como |
+|---|---|
+| Cifra | AES-256-GCM |
+| Chave | Uma por conteúdo: cada arquivo e cada linha de journal é cifrado com uma chave própria, derivada com HKDF-SHA512 a partir da chave de dados e de um salt aleatório de 32 bytes guardado junto com o conteúdo. Isso elimina o limite que uma única chave AES-GCM tem para nonces aleatórios |
+| Frase-senha (uma `CHATCLI_ENCRYPTION_KEY` com menos de 32 caracteres) | Fortalecida com Argon2id e PBKDF2-HMAC-SHA512, combinados com HKDF-SHA512 |
+| Arquivo de recuperação | Versão 2: Argon2id + PBKDF2-HMAC-SHA512 (600.000 iterações) + AES-256-GCM |
+
+Os dados em repouso não usam criptografia assimétrica, então não há troca de chaves a substituir: a exposição deles a um computador quântico é o tamanho da chave e o hash. Os formatos 1 e 2, gravados por versões anteriores, derivavam as chaves com HKDF-SHA256; eles continuam abrindo e são levados adiante como descrito em [Atualizando de uma versão anterior](#de-um-formato-cifrado-anterior). O `/config security` mostra os algoritmos em uso. [Criptografia Pós-Quântica](/pt/security/post-quantum) cobre o restante da criptografia do ChatCLI.
+
 As credenciais em `auth-profiles.json` (OAuth e API keys) já eram cifradas, com uma chave própria. Essa chave agora também fica no keychain.
 
 **Não cifrados, de propósito:**
 - o contador do orçamento diário, `costs/daily-spend.json`, que é lido antes de qualquer chave ser necessária;
 - as exportações que você pede (`/session export`, `/memory export`, `/context export`), que são arquivos para levar a outro lugar (veja [Exportações](#exportações));
-- a trilha de auditoria encadeada por hash (`CHATCLI_AUDIT_LOG_PATH`), selada linha a linha só com uma chave de `CHATCLI_ENCRYPTION_KEY`: é um arquivo que operadores enviam a um pipeline de logs;
+- a trilha de auditoria encadeada por hash (`CHATCLI_AUDIT_LOG_PATH`, uma cadeia SHA-512), selada linha a linha só com uma chave de `CHATCLI_ENCRYPTION_KEY`: é um arquivo que operadores enviam a um pipeline de logs;
 - os checkpoints do coder, que são cópias dos arquivos do projeto que já estão em disco em texto puro;
 - o diretório de rascunho de uma sessão de agente, que é removido quando a sessão termina;
 - o [vault da memória](/pt/context/knowledge-graph) (`~/.chatcli/vault`, ou `CHATCLI_MEMORY_VAULT_DIR`), uma projeção do grafo da memória no estilo Obsidian que existe para ser aberta num editor. Ele é gravado em texto puro (arquivos `0600`, diretórios `0700`) qualquer que seja a configuração em repouso; campos do perfil marcados como sensíveis, ou cuja chave os marca como privados (finanças, documentos, contato, saúde, família…), saem mascarados como `‹private›` (um nome privado vira `user`), segredos dentro de documentos e notas do diário são mascarados pelo mesmo redator do caminho do modelo, e transcrições de sessão nunca entram (a nota de uma sessão traz só o título e os links). `CHATCLI_MEMORY_VAULT=false` para de gerá-lo; um vault existente fica para você apagar. No servidor, o valor do Helm `memory.vault.enabled` e o campo do operator `spec.features.memory.vault` controlam a mesma chave.
 
 ## Onde fica a chave
 
-O ChatCLI guarda um segredo no repositório de credenciais do sistema operacional. A chave que cifra seus dados é derivada dele (HKDF-SHA256), assim como uma chave separada para o store de credenciais. As duas vêm do mesmo segredo, mas são criptograficamente separadas.
+O ChatCLI guarda um segredo no repositório de credenciais do sistema operacional. A chave que cifra seus dados é derivada dele (HKDF-SHA256), assim como uma chave separada para o store de credenciais. As duas vêm do mesmo segredo, mas são criptograficamente separadas. Cada arquivo e cada linha de journal é então cifrado com uma chave própria, derivada da chave de dados com HKDF-SHA512 ([Algoritmos](#algoritmos)).
 
 | SO | Store | Observações |
 |---|---|---|
@@ -84,13 +97,15 @@ export CHATCLI_ENCRYPTION_KEY="<chave de recuperação>"
 /config security recovery-key --save ~/chatcli-recovery.json
 ```
 
-Ele pede uma senha duas vezes (mínimo de 12 caracteres) e grava a chave de recuperação cifrada com ela (Argon2id + AES-256-GCM). O arquivo não abre nada sem a senha, então guarde os dois em lugares diferentes. Numa máquina nova, ou depois de reinstalar:
+Ele pede uma senha duas vezes (mínimo de 12 caracteres) e grava a chave de recuperação cifrada com ela (Argon2id + PBKDF2-HMAC-SHA512 com 600.000 iterações + AES-256-GCM). O arquivo não abre nada sem a senha, então guarde os dois em lugares diferentes. Numa máquina nova, ou depois de reinstalar:
 
 ```text
 /config security recovery-key --restore ~/chatcli-recovery.json
 ```
 
 Ele pede a senha e move seus dados para a chave do keychain desta máquina; a chave nunca é exibida nem digitada.
+
+A chave de recuperação em si não mudou com o formato versão 3: uma chave de recuperação que você já guarda continua válida, e um arquivo de recuperação salvo por uma versão anterior (versão 1) continua restaurando.
 
 ## Escolhendo a chave você mesmo
 
@@ -106,7 +121,7 @@ export CHATCLI_ENCRYPTION_KEY="$(openssl rand -base64 32)"
 
 Não é um caminho sem volta. O ChatCLI sempre tem a própria chave no keychain, separada da sua. O `/config security use-keychain` abre cada arquivo com a sua chave e grava de novo com a chave do keychain (ele não copia a sua chave para o keychain); depois disso, remova a variável. O ChatCLI cifra com uma chave por vez (a sua enquanto a variável estiver definida, a do keychain nos demais casos), mas quando um arquivo não abre com essa chave ele tenta a outra, então um arquivo cifrado com qualquer uma das duas continua abrindo.
 
-Um segredo com 32 caracteres ou mais é usado diretamente. Um mais curto é tratado como frase-senha e fortalecido com Argon2id. Guarde-o num gerenciador de segredos: dados cifrados com ele não abrem sem ele.
+Um segredo com 32 caracteres ou mais é usado diretamente. Um mais curto é tratado como frase-senha e fortalecido com Argon2id e PBKDF2-HMAC-SHA512, combinados com HKDF-SHA512. Guarde-o num gerenciador de segredos: dados cifrados com ele não abrem sem ele.
 
 <Note>
 O `chatcli server` nunca cria uma chave sozinho; no Kubernetes a chave mora num Secret. Veja [Kubernetes](#kubernetes).
@@ -157,8 +172,16 @@ Seus dados continuam abrindo durante e depois da migração: um arquivo em texto
 /config security reseal
 ```
 
+### De um formato cifrado anterior
+
+Stores já cifrados no formato 1 ou 2 não pedem nada de você:
+
+- Eles continuam abrindo, com a chave atual, uma chave aposentada (`CHATCLI_ENCRYPTION_KEY_PREVIOUS`) ou a chave de fallback.
+- Com a chave padrão do keychain, uma passada em segundo plano os regrava no formato 3 uma vez, mantendo a data de modificação de cada arquivo.
+- Com uma chave de `CHATCLI_ENCRYPTION_KEY` (um servidor, o operator), nada é regravado sem você pedir: cada store passa para o formato 3 no próximo save, e o `/config security reseal` regrava o resto.
+
 <Note>
-Uma versão **anterior** do ChatCLI não lê os stores cifrados: ela não sabe onde a chave está. Para voltar a uma delas, primeiro regrave os stores em texto puro com a versão nova:
+Uma versão **anterior** do ChatCLI não lê os stores cifrados: ela não sabe onde a chave está, e uma versão de antes do formato 3 não abre o que esta grava. Para voltar a uma delas, primeiro regrave os stores em texto puro com a versão nova:
 
 ```bash
 export CHATCLI_ENCRYPTION_KEY=off
@@ -181,6 +204,8 @@ O `/config security` mostra:
 | Fingerprint da chave | Os 8 primeiros caracteres hex de um hash da chave, para comparar máquinas sem mostrar a chave |
 | Dados locais cifrados | `sim`, `em andamento`, quantos arquivos ficaram para o próximo início, ou `pendente` |
 | Stores travados | Stores da memória cifrados com uma chave que este processo não tem. Ficam somente leitura para que nada os sobrescreva |
+
+Ele também mostra os algoritmos em uso.
 
 **Indisponível** significa que a chave não pôde ser lida: um keychain do macOS travado numa sessão SSH, ou um Linux com `secret-tool` mas sem sessão de desktop. O ChatCLI então grava os dados novos em texto puro e não abre os arquivos cifrados até a chave voltar a ficar acessível. Ele nunca gera uma chave nova nesse estado, porque uma chave nova deixaria órfãos os dados cifrados com a antiga. Destrave o keychain, ou defina `CHATCLI_KEYCHAIN_BACKEND=file` em máquinas que nunca têm sessão de desktop.
 
@@ -244,6 +269,9 @@ Para o que fazer quando algo dá errado — keychain travado, máquina nova, um 
 <CardGroup cols={2}>
   <Card title="Visão geral de segurança" icon="shield-halved" href="/pt/security/overview">
     Cada camada de proteção e o seu estado.
+  </Card>
+  <Card title="Criptografia Pós-Quântica" icon="atom" href="/pt/security/post-quantum">
+    Os algoritmos por trás dos dados, das conexões, dos releases, dos plugins e dos tokens.
   </Card>
   <Card title="Gerenciamento de sessões" icon="floppy-disk" href="/pt/context/session-management">
     Sessões, autosave e o journal de transcrição.

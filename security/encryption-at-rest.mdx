@@ -31,19 +31,32 @@ Encryption at rest protects data **on disk**. A process running as your user whi
 
 Each payload is bound to its own path and tenant (authenticated data), so a file copied to another store or another tenant does not open there.
 
+## Algorithms
+
+Sealed data is written in format version 3:
+
+| What | How |
+|---|---|
+| Cipher | AES-256-GCM |
+| Key | One per payload: each file and each journal line is sealed under its own key, derived with HKDF-SHA512 from the data key and a random 32-byte salt stored with the payload. This removes the limit a single AES-GCM key has on random nonces |
+| Passphrase (a `CHATCLI_ENCRYPTION_KEY` shorter than 32 characters) | Stretched with Argon2id and PBKDF2-HMAC-SHA512, combined with HKDF-SHA512 |
+| Recovery file | Version 2: Argon2id + PBKDF2-HMAC-SHA512 (600,000 iterations) + AES-256-GCM |
+
+Data at rest uses no asymmetric cryptography, so there is no key exchange to replace: its exposure to a quantum computer is the key size and the hash. Formats 1 and 2, written by earlier versions, derived their keys with HKDF-SHA256; they still open and are moved forward as described in [Upgrading from an older version](#from-an-earlier-encrypted-format). `/config security` shows the algorithms in use. [Post-Quantum Cryptography](/security/post-quantum) covers the rest of ChatCLI's cryptography.
+
 The credentials in `auth-profiles.json` (OAuth and API keys) were already encrypted, with their own key. That key now lives in the keychain too.
 
 **Not encrypted, on purpose:**
 - the daily budget counter, `costs/daily-spend.json`, which is read before any key is needed;
 - exports you ask for (`/session export`, `/memory export`, `/context export`), which are files you take somewhere else (see [Exports](#exports));
-- the hash-chained audit trail (`CHATCLI_AUDIT_LOG_PATH`), which is sealed line by line only under a key from `CHATCLI_ENCRYPTION_KEY`: it is a file operators ship to a log pipeline;
+- the hash-chained audit trail (`CHATCLI_AUDIT_LOG_PATH`, a SHA-512 chain), which is sealed line by line only under a key from `CHATCLI_ENCRYPTION_KEY`: it is a file operators ship to a log pipeline;
 - coder checkpoints, which are copies of the project files that are already on disk in plaintext;
 - the scratch directory of an agent session, which is removed when the session ends;
 - the [memory vault](/context/knowledge-graph) (`~/.chatcli/vault`, or `CHATCLI_MEMORY_VAULT_DIR`), an Obsidian-style projection of the memory graph that exists to be opened in an editor. It is written in plaintext (files `0600`, directories `0700`) whatever the at-rest setting; profile fields flagged sensitive, or whose key marks them as private (finance, documents, contact, health, family…), are masked as `‹private›` (a private name becomes `user`), secrets inside documents and journal notes are masked by the same redactor the model path uses, and session transcripts never enter it (a session note carries only its title and links). `CHATCLI_MEMORY_VAULT=false` stops generating it; an existing vault is left for you to delete. On a server, the Helm value `memory.vault.enabled` and the operator field `spec.features.memory.vault` set the same switch.
 
 ## Where the key lives
 
-ChatCLI keeps one secret in the operating system's credential store. The key that seals your data is derived from it (HKDF-SHA256), and so is a separate key for the credential store. Both come from the same secret but are cryptographically separate.
+ChatCLI keeps one secret in the operating system's credential store. The key that seals your data is derived from it (HKDF-SHA256), and so is a separate key for the credential store. Both come from the same secret but are cryptographically separate. Each file and each journal line is then sealed under a key of its own, derived from the data key with HKDF-SHA512 ([Algorithms](#algorithms)).
 
 | OS | Store | Notes |
 |---|---|---|
@@ -84,13 +97,15 @@ The same value is what a cron job, a container or an SSH session that cannot rea
 /config security recovery-key --save ~/chatcli-recovery.json
 ```
 
-It asks for a passphrase twice (at least 12 characters) and writes the recovery key sealed with it (Argon2id + AES-256-GCM). The file opens nothing without the passphrase, so keep the two in different places. On a new machine, or after a reinstall:
+It asks for a passphrase twice (at least 12 characters) and writes the recovery key sealed with it (Argon2id + PBKDF2-HMAC-SHA512 with 600,000 iterations + AES-256-GCM). The file opens nothing without the passphrase, so keep the two in different places. On a new machine, or after a reinstall:
 
 ```text
 /config security recovery-key --restore ~/chatcli-recovery.json
 ```
 
 It asks for the passphrase and moves your data onto this machine's keychain key; the key is never shown or typed.
+
+The recovery key itself did not change with format version 3: a recovery key you already keep stays valid, and a recovery file saved by an earlier version (version 1) still restores.
 
 ## Choosing the key yourself
 
@@ -106,7 +121,7 @@ export CHATCLI_ENCRYPTION_KEY="$(openssl rand -base64 32)"
 
 It is not a one-way choice. ChatCLI always has its own key in the keychain, separate from yours. `/config security use-keychain` opens every file with your key and writes it again with the keychain key (it does not copy your key into the keychain); after that, remove the variable. ChatCLI encrypts with one key at a time (yours while the variable is set, the keychain key otherwise), but when a file does not open with that key it tries the other one, so a file encrypted with either key keeps opening.
 
-A secret of 32 characters or more is used directly. A shorter one is treated as a passphrase and stretched with Argon2id. Keep it in a secret manager: data sealed with it does not open without it.
+A secret of 32 characters or more is used directly. A shorter one is treated as a passphrase and stretched with Argon2id and PBKDF2-HMAC-SHA512, combined with HKDF-SHA512. Keep it in a secret manager: data sealed with it does not open without it.
 
 <Note>
 `chatcli server` never creates a key on its own; on Kubernetes the key lives in a Secret. See [Kubernetes](#kubernetes).
@@ -157,8 +172,16 @@ Your existing data keeps opening during and after the migration: a plaintext fil
 /config security reseal
 ```
 
+### From an earlier encrypted format
+
+Stores already encrypted in format 1 or 2 need nothing from you:
+
+- They still open, with the current key, a retired key (`CHATCLI_ENCRYPTION_KEY_PREVIOUS`) or the fallback key.
+- With the default keychain key, a background pass rewrites them in format 3 once, keeping each file's modification time.
+- With a key from `CHATCLI_ENCRYPTION_KEY` (a server, the operator), nothing is rewritten unasked: each store moves to format 3 when it is next saved, and `/config security reseal` rewrites the rest.
+
 <Note>
-An **older** ChatCLI version cannot read the encrypted stores: it does not know where the key lives. To go back to one, first write the stores back in plaintext with the new version:
+An **older** ChatCLI version cannot read the encrypted stores: it does not know where the key lives, and a version from before format 3 cannot open what this one writes. To go back to one, first write the stores back in plaintext with the new version:
 
 ```bash
 export CHATCLI_ENCRYPTION_KEY=off
@@ -181,6 +204,8 @@ With encryption off, `reseal` decrypts every store instead of sealing it. Then i
 | Key fingerprint | First 8 hex characters of a hash of the key, to compare machines without showing the key |
 | Local data sealed | `yes`, `in progress`, how many files are left for the next start, or `pending` |
 | Locked stores | Memory stores sealed with a key this process does not have. They are kept read-only so nothing overwrites them |
+
+It also shows the algorithms in use.
 
 **Unavailable** means the key could not be read: a locked macOS keychain in an SSH session, or Linux with `secret-tool` but no desktop session. ChatCLI then writes new data in plaintext and cannot open sealed files until the key is reachable again. It never generates a new key in that state, because a new key would orphan the data sealed with the old one. Unlock the keychain, or set `CHATCLI_KEYCHAIN_BACKEND=file` on machines that never have a desktop session.
 
@@ -244,6 +269,9 @@ For what to do when something goes wrong — a locked keychain, a new machine, a
 <CardGroup cols={2}>
   <Card title="Security overview" icon="shield-halved" href="/security/overview">
     Every protection layer and its status.
+  </Card>
+  <Card title="Post-Quantum Cryptography" icon="atom" href="/security/post-quantum">
+    The algorithms behind data, connections, releases, plugins and tokens.
   </Card>
   <Card title="Session management" icon="floppy-disk" href="/context/session-management">
     Sessions, autosave and the transcript journal.

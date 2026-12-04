@@ -1,0 +1,173 @@
+---
+title: "Criptografia Pós-Quântica"
+sidebarTitle: "Criptografia Pós-Quântica"
+description: "Como o ChatCLI protege dados, conexões, releases, plugins e tokens contra um futuro computador quântico: os algoritmos da CNSA 2.0 que ele usa (ML-KEM, ML-DSA-87, SHA-512, AES-256), o que mudou em relação às versões anteriores, o que migra sozinho e o que continua clássico e por quê."
+icon: "atom"
+---
+
+Um computador quântico de grande porte quebra os algoritmos de chave pública em que a maior parte do software se apoia hoje: RSA, troca de chaves por curva elíptica e assinaturas por curva elíptica. Criptografia simétrica e hashes sobrevivem, desde que a chave e o digest sejam grandes o bastante. Tráfego gravado agora pode ser decifrado depois, então a troca de chaves precisa ser substituída antes que esse computador exista, e não depois.
+
+O ChatCLI usa os algoritmos da suíte [CNSA 2.0](https://media.defense.gov/2022/Sep/07/2003071834/-1/-1/0/CSA_CNSA_2.0_ALGORITHMS_.PDF) em todo lugar em que ele mesmo escolhe o algoritmo. Esta página é o mapa: uma seção para cada lugar em que há criptografia, com o que a protege, o que você precisa fazer (em geral, nada) e o que continua clássico.
+
+## Visão rápida
+
+| Onde | Algoritmo | O que você faz |
+|---|---|---|
+| Dados em disco | AES-256-GCM, uma chave por payload, HKDF-SHA512 | nada: os dados antigos são migrados |
+| Troca de chaves do TLS | ML-KEM (FIPS 203) híbrido com uma curva clássica, sempre que o outro lado suporta | nada por padrão; defina `CHATCLI_TLS_PQ` para tornar obrigatório |
+| Assinatura das releases (`chatcli update`) | Ed25519 **e** ML-DSA-87 (FIPS 204), as duas obrigatórias, sobre checksums SHA-512 | nada |
+| Assinatura de plugins | Ed25519 **e** ML-DSA-87, as duas obrigatórias | publicadores: `chatcli plugin keygen --upgrade` |
+| JWT do servidor | ML-DSA-87 ou RS256 com chaves públicas; HS512 ou HS256 com segredo compartilhado | opcional: `chatcli jwt keygen` e emitir tokens ML-DSA-87 |
+| Trilha de auditoria | cadeia de hashes SHA-512 | nada: as trilhas existentes continuam verificando |
+| Confiança de workspace | fingerprint SHA-512 | nada: workspaces confiados continuam confiados |
+| Webhooks próprios | HMAC-SHA512 ao lado do HMAC-SHA256 | opcional: verificar o header SHA-512 |
+
+Dois princípios valem em todas as linhas:
+
+- **Híbrido, não substituição.** Onde um algoritmo pós-quântico entra, o clássico continua ao lado dele e os dois precisam resistir. ML-KEM e ML-DSA são recentes; uma falha encontrada em qualquer um deles não deixa o ChatCLI mais fraco do que ele era antes.
+- **Migração transparente.** Dados, chaves, assinaturas e trilhas criados por versões anteriores continuam funcionando. Nada é reescrito de um jeito que possa deixá-lo órfão, e nada pede conversão manual.
+
+## Dados em disco
+
+Tudo o que o ChatCLI sela em `~/.chatcli` usa AES-256-GCM. Cada arquivo e cada linha de journal é selado com **a sua própria chave**, derivada com HKDF-SHA512 a partir do segredo de dados e de um salt aleatório de 32 bytes guardado junto do payload. Uma passphrase em `CHATCLI_ENCRYPTION_KEY` com menos de 32 caracteres é esticada com Argon2id e PBKDF2-HMAC-SHA512 juntos.
+
+Dados armazenados não usam criptografia de chave pública, então não há troca de chaves a substituir aqui: a exposição deles a um computador quântico é o tamanho da chave e o hash, e os dois estão no topo da suíte.
+
+Stores gravados por versões anteriores continuam abrindo e são regravados no formato novo sozinhos. A sua chave de recuperação não mudou. Veja [Criptografia em Repouso](/pt/security/encryption-at-rest) para a migração e o caminho de downgrade.
+
+## TLS
+
+Toda conexão TLS que o ChatCLI abre ou aceita negocia uma **troca de chaves híbrida**, uma curva clássica combinada com ML-KEM, sempre que o outro lado suporta. Isso vale para o cliente e o servidor (`chatcli connect`, `chatcli server`), o operator do Kubernetes, a sonda de saúde e as chamadas de saída para provedores de LLM, webhooks e SMTP.
+
+`CHATCLI_TLS_PQ` decide o que acontece quando o outro lado não suporta:
+
+| Valor | Entre componentes do ChatCLI (cliente, servidor, operator, sonda de saúde) | Para outros serviços (provedores de LLM, webhooks, SMTP) |
+|---|---|---|
+| `prefer` (padrão) | híbrida quando disponível, clássica caso contrário | híbrida quando disponível, clássica caso contrário |
+| `require` | troca de chaves clássica recusada | como `prefer` |
+| `cnsa` | apenas `SecP384r1MLKEM1024`: ML-KEM-1024, o conjunto de parâmetros da CNSA 2.0, com P-384 | como `prefer` |
+| `require-all` | como `require` | troca de chaves clássica recusada |
+| `cnsa-all` | como `cnsa` | troca de chaves clássica recusada |
+
+A variável é lida pela CLI, pelo servidor e pelo operator. No Kubernetes ela é `security.tlsPostQuantum` nos dois charts Helm e `spec.server.security.tlsPostQuantum` em uma Instance.
+
+<AccordionGroup>
+  <Accordion title="Adotando um modo estrito">
+    Uma ponta basta. Um servidor em `cnsa` e um cliente no padrão negociam ML-KEM-1024, e o inverso também, porque os clientes do ChatCLI e o operator já oferecem todos os grupos. Defina o modo primeiro no servidor, confirme, e depois nos clientes que devem recusar um servidor sem ele.
+
+    Um modo estrito vale para quem termina o TLS. Um ingress, um sidecar de mesh ou um load balancer na frente do servidor precisa suportar os grupos que o modo exige, ou as conexões que passam por ele são recusadas.
+  </Accordion>
+  <Accordion title="Um modo estrito não tem texto puro">
+    Um modo estrito exige uma troca de chaves pós-quântica, e uma conexão em texto puro não tem nenhuma. Em qualquer modo diferente de `prefer`:
+
+    - o servidor se recusa a subir sem certificado;
+    - o operator se recusa a subir se a API REST dele não tiver TLS (`security.apiTLS.*`);
+    - um cliente recusa `CHATCLI_ALLOW_INSECURE=true`;
+    - a sonda de saúde se recusa a rodar sem o certificado do servidor.
+  </Accordion>
+  <Accordion title="Conferindo o que foi negociado">
+    ```bash
+    chatcli healthcheck -addr server.example.com:50051 -tls-cert server.crt -show-tls
+    ```
+
+    ```text
+    TLS: TLS 1.3, troca de chaves SecP384r1MLKEM1024 (post-quantum hybrid), cifra TLS_AES_128_GCM_SHA256
+    server.example.com:50051 está servindo.
+    ```
+
+    `/config security` mostra o modo em vigor na sessão atual.
+  </Accordion>
+  <Accordion title="Um valor inválido">
+    Um valor que não é reconhecido é erro na subida do servidor e do operator. Na CLI ele é avisado na tela e o modo mais estrito passa a valer, de forma que um erro de digitação nunca enfraquece uma sessão.
+  </Accordion>
+</AccordionGroup>
+
+<Note>
+Os certificados continuam assinados com algoritmos clássicos: as autoridades certificadoras públicas e o ecossistema de TLS ainda não emitem certificados pós-quânticos. Um certificado clássico protege contra personificação hoje, o que um computador quântico futuro não consegue desfazer depois do fato. A troca de chaves híbrida é o que protege o tráfego gravado de ser decifrado mais tarde. A cifra de registro do TLS 1.3 é escolhida pela pilha de TLS do Go e não pode ser fixada.
+</Note>
+
+## Releases
+
+O `chatcli update` autentica uma release com uma **assinatura híbrida**: Ed25519 e ML-DSA-87 sobre a mesma declaração, as duas obrigatórias. A declaração diz o que está sendo assinado, com que finalidade e por qual par de chaves, de forma que uma assinatura não pode ser reaproveitada para outra coisa e uma metade não pode ser combinada com outra chave.
+
+| Asset | O que é |
+|---|---|
+| `checksums-sha512.txt` | SHA-512 de cada asset da release |
+| `checksums-sha512.txt.sig` | a assinatura híbrida sobre esse arquivo |
+| `checksums.txt`, `checksums.txt.sig` | SHA-256 e Ed25519, ainda publicados para os binários lançados antes da assinatura híbrida e para conferências manuais |
+
+O atualizador verifica a assinatura híbrida contra o par de chaves embutido no binário e, em seguida, o SHA-512 do download. Ele recusa uma release com apenas uma metade válida, apenas com o formato anterior, ou sem os assets novos. Um binário antigo se atualiza uma vez pelos assets Ed25519 e, dali em diante, verifica toda atualização com a assinatura híbrida. Veja [Auto-Update](/pt/start/auto-update).
+
+As imagens de container são assinadas com Cosign e o Homebrew verifica SHA-256: são os mecanismos desses ecossistemas e não mudaram.
+
+## Plugins
+
+As chaves de assinatura de plugins também são híbridas, tanto para plugins de ferramenta quanto para plugins de provedor.
+
+```bash
+# Uma chave nova de publicador
+chatcli plugin keygen --output ./keys
+
+# Uma chave Ed25519 existente: acrescenta a metade ML-DSA-87 e mantém a chave
+chatcli plugin keygen --upgrade --output ./keys
+```
+
+- Uma chave híbrida aceita apenas uma assinatura com as duas metades. Remover a metade ML-DSA-87 ou apresentar o formato anterior não verifica.
+- Um arquivo de assinatura ainda começa pela assinatura Ed25519, de forma que um plugin assinado hoje instala em versões do ChatCLI anteriores à mudança.
+- O fingerprint de uma chave clássica é `SHA256:…`; o de uma híbrida é `SHA512:…`. `chatcli plugin verify` e `chatcli plugin trust list` dizem de que tipo é um plugin ou uma chave.
+- Quando um publicador faz o upgrade, uma instalação que fixou o fingerprint anterior aceita a sucessora híbrida sem perguntar, porque a chave em que ela já confia assinou pelo par. O pin passa para o fingerprint híbrido e não volta.
+- Chaves e assinaturas de antes da mudança continuam funcionando.
+
+Veja [Sistema de Plugins](/pt/extensions/plugin-system).
+
+## Tokens do servidor (JWT)
+
+O material de chave que você configura decide quais algoritmos o servidor aceita, nunca o token:
+
+| Material | Aceito |
+|---|---|
+| Chaves públicas ML-DSA-87 em `CHATCLI_JWT_PUBLIC_KEY` | `ML-DSA-87` |
+| Chaves públicas RSA em `CHATCLI_JWT_PUBLIC_KEY` | `RS256` |
+| Os dois tipos no mesmo arquivo | os dois, cada um contra as suas próprias chaves |
+| Segredo compartilhado em `CHATCLI_JWT_SECRET` | `HS512` e `HS256` |
+
+O RS256 é a parte que um computador quântico quebra. Provedores de identidade ainda não emitem tokens ML-DSA-87, então o próprio ChatCLI pode emiti-los:
+
+```bash
+chatcli jwt keygen --output ./jwt
+export CHATCLI_JWT_PUBLIC_KEY=./jwt/jwt-signing.pub      # no servidor
+
+chatcli jwt sign --key ./jwt/jwt-signing.key --subject alice --role user --ttl 8h
+```
+
+Para migrar sem corte, coloque a chave pública RSA e a chave pública ML-DSA-87 no mesmo arquivo: tokens dos dois tipos são aceitos até o último token RS256 expirar. Um segredo compartilhado não precisa de nada: ele já aceita HS512, e `chatcli jwt sign --secret-env CHATCLI_JWT_SECRET --subject alice` emite um. Veja [Modo Servidor](/pt/server/server-mode).
+
+## Hashes de integridade
+
+Onde o ChatCLI escolhe um hash para proteger integridade, ele é SHA-512:
+
+- **Trilha de auditoria.** Cada entrada é encadeada à anterior com SHA-512. Entradas gravadas com SHA-256 por versões anteriores continuam verificando, e uma trilha passa para o hash novo na primeira entrada que uma versão atual acrescenta. `/config security verify-audit` informa quantas entradas usam cada hash.
+- **Confiança de workspace.** `chatcli trust` registra um fingerprint SHA-512 dos arquivos que podem executar código ou mudar a postura de segurança. Um workspace confiado antes continua confiado enquanto esses arquivos não mudarem.
+- **Webhooks.** O webhook do gateway envia `X-ChatCLI-Signature-512` ao lado de `X-ChatCLI-Signature`, e o canal de webhook do operator envia `X-Signature-512` ao lado de `X-Signature-256`. Os headers SHA-256 não mudaram para os receptores que os conferem. Veja [Webhook](/pt/gateway/webhook).
+
+## O que continua clássico, e por quê
+
+| O quê | Por quê |
+|---|---|
+| Certificados TLS | As CAs públicas ainda não emitem certificados pós-quânticos. A troca de chaves, que é do que o tráfego gravado depende, é híbrida. |
+| Verificação de webhook do Slack e do WhatsApp, OAuth PKCE, AWS SigV4 | A plataforma do outro lado define o algoritmo. |
+| Assinaturas Cosign das imagens, checksums do Homebrew | São os mecanismos desses ecossistemas. |
+| A derivação da chave de recuperação (HKDF-SHA256 a partir do segredo raiz) | Mudá-la trocaria toda chave de recuperação já guardada fora da máquina. Toda chave que sela dados é derivada dela com HKDF-SHA512. |
+| Digests SHA-256 dos arquivos de modelos de voz que o ChatCLI baixa | São os digests que o publicador divulga, então continuam comparáveis com a origem. |
+
+## Checklist de hardening
+
+Para uma implantação que deve recusar qualquer coisa clássica entre os seus próprios componentes:
+
+- [ ] `CHATCLI_TLS_PQ=cnsa` no servidor (`security.tlsPostQuantum: cnsa` no chart, `spec.server.security.tlsPostQuantum: cnsa` em uma Instance), com TLS habilitado.
+- [ ] O mesmo no operator, com TLS na API REST dele.
+- [ ] O que termina o TLS na frente deles suporta `SecP384r1MLKEM1024`.
+- [ ] `chatcli healthcheck -show-tls` informa `SecP384r1MLKEM1024 (post-quantum hybrid)`.
+- [ ] Verificação de JWT configurada apenas com chaves públicas ML-DSA-87, ou segredo compartilhado com os emissores em HS512.
+- [ ] Publicadores de plugins migrados para chaves híbridas (`chatcli plugin trust list` não mostra nenhuma chave apenas Ed25519).
+- [ ] `/config security verify-audit` informa todas as entradas em SHA-512 nas trilhas novas.
