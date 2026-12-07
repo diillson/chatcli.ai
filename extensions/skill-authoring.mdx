@@ -1,7 +1,7 @@
 ---
 title: "Skill Authoring (@skill)"
 sidebarTitle: "Skill Authoring"
-description: "The agent writes and evolves its own skills from what it learns — create, update, view, usage analytics and shareable packs."
+description: "The agent writes and evolves its own skills from what it learns — instructions, scripts, templates, examples and references in one package, with usage analytics and shareable packs."
 icon: "wand-magic-sparkles"
 ---
 
@@ -27,16 +27,54 @@ The **`@skill`** tool lets the agent **grow its own capabilities**: when it lear
 
 | Subcommand | Purpose |
 |---|---|
-| `create {name, description, content, triggers?, allowed_tools?}` | create a new skill |
-| `update {name, ...}` | evolve an existing skill (no duplicates); only the fields you send change — omitted ones (description, body, triggers, `allowed-tools`, `paths`, `model`, …) are kept as written |
+| `create {name, description, content, triggers?, allowed_tools?, files?}` | create a new skill, with its [package files](#a-skill-is-a-package) if any |
+| `update {name, ..., files?, remove_files?}` | evolve an existing skill (no duplicates); only the fields you send change — omitted ones (description, body, triggers, `allowed-tools`, `paths`, `model`, …) are kept as written. `files` adds or replaces one file at a time; `remove_files` deletes by path |
 | `list` | list saved skills |
-| `show {name}` | print a skill's content |
+| `show {name, file?}` | print a skill's content and the list of files its package bundles; with `file`, print that file |
 | `remove {name}` | delete a skill |
 | `stats` | **usage analytics** (which skills earn their keep) |
 | `export {names?, out}` | bundle skills into a shareable JSON pack |
 | `import {path}` | install skills from a pack |
 
 `name` is a validated kebab-case slug (no path traversal). `create` won't clobber; `update` requires the skill to exist.
+
+---
+
+## A skill is a package
+
+A skill made of prose alone makes the model retype the same commands and re-derive the same output shape every time it fires. Next to `SKILL.md` a skill can carry files, passed as `files` on `create` or `update`:
+
+| Path | What goes there | When it is worth it |
+|---|---|---|
+| `scripts/<file>` | commands to **run** | the same commands would be retyped every time |
+| `templates/<file>` | a file to **copy and fill in** | the output has a fixed shape (config, PR body, report) |
+| `examples/<file>` | a **worked example**: input and expected result | following is easier than describing |
+| `references/<file>` | **long detail** the body only points at | it would bloat the body and most runs do not need it |
+| `assets/<file>` | any other text the procedure uses | — |
+| `<name>.md` | a document next to `SKILL.md` | a second topic deserves its own page |
+
+```text
+<tool_call name="@skill" args='{"cmd":"create","args":{
+  "name":"release-notes",
+  "description":"Write release notes from the merged PRs.",
+  "triggers":["release notes","changelog"],
+  "content":"# Release notes\n\n1. Run scripts/merged-prs.sh <tag> to list what merged.\n2. Copy templates/notes.md and fill each section.",
+  "files":[
+    {"path":"scripts/merged-prs.sh","content":"#!/usr/bin/env bash\nset -euo pipefail\ngit log --merges --oneline \"$1\"..HEAD\n"},
+    {"path":"templates/notes.md","content":"## Highlights\n\n- \n\n## Fixes\n\n- \n"}
+  ]
+}}' />
+```
+
+What holds for the files:
+
+- **The body says when to use each one, by its relative path.** A file the body never mentions is never opened; the `create`/`update` result says so when one was left unreferenced.
+- **Short body, detail in `references/`.** The body rides in the prompt every time the skill fires; the files are read only when a step needs them. It is also what keeps the skill inside the [injection budget](/extensions/skill-registry#skill-injection-budget).
+- **Text only, up to 256 KB per file, at most 32 per call**, with a relative path inside the skill. An absolute path, `..`, a hidden file, a folder outside the list above and a symbolic link along the way are refused, and the refusal comes before anything is written: one invalid file never leaves half a skill behind.
+- A script with a shebang (`#!`) is written executable for its owner only (`0700`); every other file is `0600`. A script without a shebang needs a known extension (`.sh .py .js .ts .rb .go .php .ps1`) for ChatCLI to know how to run it.
+- `files` takes the list `[{path, content}]` or an object `{"path": "content"}`.
+
+When the skill activates, the injected block lists the package's files with the path of each and the command that runs each script. The skills directory is open to the file tools for reading (writing stays with `@skill`), so the model opens a template or runs a script from any project. In chat, which has no file tools, a package document is read with [`context_pull`](/context/prefix-curation).
 
 ---
 
@@ -49,7 +87,7 @@ agent learns → @skill create/update → writes ~/.chatcli/skills/<name>/SKILL.
             loader discovers next turn → auto-activates on triggers
 ```
 
-The bundled **`skill-authoring`** skill guides the agent on *when* and *how* to author (capture a repeated workflow, good descriptions/triggers, evolve instead of duplicate).
+The bundled **`skill-authoring`** skill guides the agent on *when* and *how* to author (capture a repeated workflow, good descriptions/triggers, evolve instead of duplicate, and when a script, a template, an example or a reference is worth more than prose).
 
 **Generalization.** A run is about an entity — one team, one service, one repository — and a skill learned from it must be about the competence. The self-evolve prompt asks for `team-match-info`, not `flamengo-match-info`, with the entity as an input in the body and generic words in the triggers. And before a new skill is written, its keywords (name, description, triggers) are compared with every installed skill's; a candidate that shares at least half of its keywords with an existing skill (three words or more) is folded into that skill as an evolution instead of authored beside it. The notice says so: `folded into an existing skill: corinthians-match-info → team-match-info`.
 
@@ -59,10 +97,15 @@ The bundled **`skill-authoring`** skill guides the agent on *when* and *how* to 
 
 Skills used to appear only when the model remembered to call `@skill` — so you had to *ask*. Now they author and evolve themselves, **riding the same memory-extraction pass** (no extra LLM call): each turn the prompt carries only a compact skill index card; when the pass detects a new reusable procedure it **authors** the skill, and when an insight improves an existing one it **reuses that exact name** and pulls only that skill's body on demand for an **additive merge** (preserving what already works). Evolution only adds: triggers it proposes join the existing ones (case and accents ignored when de-duplicating), and frontmatter it does not author — `allowed-tools`, `paths`, `model`, `effort`, … — is kept.
 
+**Package files.** The same pass can author a skill together with a script, a template, an example or a reference (up to 8 files per skill), and can add them in an evolution. The prompt asks for a file only when it saves real work, with the exact content that worked in the conversation, no secrets, and the conversation's entity turned into an argument. In an evolution the merge is told about the new files, so the body says when to use each one.
+
+**The merge does not lose knowledge.** The merge returns the whole body, so it is given the whole body: a body over 32,000 characters is not evolved in the background (it used to be cut at 6,000 characters, and what came after was lost the first time the skill evolved). And a result under half the size of the original body is refused, leaving the skill as it was.
+
 Safety and reversibility:
 
 - Every engine write is tracked by a content-hash manifest (like the built-in seed).
-- A skill **you** authored by hand (or edited) is **backed up once** before the first modification — `@skill restore <name>` undoes it and restores your original.
+- A skill **you** authored by hand (or edited) is **backed up once** before the first modification — `@skill restore <name>` undoes it and restores your original. The restore also removes the files the engine added after the backup, except the ones you edited.
+- A package file **you** wrote or edited is never replaced in the background: the engine only writes a new path, or a file it wrote itself that nobody touched.
 - A backup failure downgrades to a suggestion; it never overwrites without a safety net.
 
 Controlled by `CHATCLI_SELFEVOLVE_MODE`:
@@ -90,12 +133,14 @@ Observability under **`/config selfevolve`** (mode + how many skills the engine 
 @skill import {path:"team-pack.json"}                              # install
 ```
 
-The pack is a JSON carrying each raw `SKILL.md` (lossless round-trip). On import, existing skills are **skipped** unless `overwrite:true`. Useful for moving skills across machines and teams.
+The pack is a JSON carrying each raw `SKILL.md` and the package's files (lossless round-trip; format version 2). An older pack, with `SKILL.md` only, still installs the same. On import, existing skills are **skipped** unless `overwrite:true`, and the pack's files are held to the same rules as files the agent writes: one that breaks a rule is left out and named in the result. Export says what did not fit the pack (binary, or over 256 KB). Useful for moving skills across machines and teams.
 
 ---
 
 ## Safety
 
-- Slug-validated name → no writes outside the skills directory.
-- Never store secrets/tokens in a skill (that's an environment/credential concern).
+- Slug-validated name, and every file path validated and confined to the skill's directory → no writes outside the skills directory, not through a symbolic link either.
+- The file tools **read** the skills directory and never write to it; changing a skill always goes through `@skill`.
+- Running a package script goes through the same policy and approval as any `exec`.
+- Never store secrets/tokens in a skill or in its files (that's an environment/credential concern).
 - [Builtin skills](/tools/builtin-skills) seeding **never** clobbers agent-authored skills.
