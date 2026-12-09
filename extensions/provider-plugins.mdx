@@ -86,6 +86,8 @@ gateway or backend ──► model vendors
     The plugin implements **authentication** (login, token, refresh) and the **model list**. ChatCLI talks to the backend with its **built-in client** for the wire format — `openai-chat`, `openai-responses`, `anthropic-messages` or `gemini` — sending the plugin's headers.
 
     Native tools, streaming, prompt caching and exact usage come for free. **Prefer this mode** whenever the backend speaks one of those formats. The format can be set per plugin and overridden per model, so one gateway can serve OpenAI-format and Anthropic-format models side by side; for an Anthropic model behind a gateway id, the model's `upstream` lets thinking, effort and fast mode resolve as for the direct API.
+
+    A backend that differs in an endpoint path, a query parameter or a request field [stays in this mode](#when-the-backend-deviates-from-the-format).
   </Card>
   <Card title="full" icon="layer-group">
     The plugin also implements **chat** over a normalized message schema: messages, tool calls, images, thinking blocks, streamed deltas and usage.
@@ -104,6 +106,61 @@ The login itself is a sequence of steps the plugin describes and ChatCLI renders
 
 Each listed model can name the built-in model it fronts with an `upstream` entry, for example `{"provider": "CLAUDEAI", "model": "claude-sonnet-4-6"}`. ChatCLI then reuses what it already knows about that model — context window, output limit, pricing and capabilities — unless the plugin sets them explicitly. A per-call cost reported by the gateway (`costUSD`) is treated as authoritative.
 
+### When the backend deviates from the format
+
+Many backends speak one of the four formats with a small difference: chat served at `/chat-completions` instead of `/chat/completions`, a mandatory `api-version` query parameter, the output limit under another name, a field the gateway requires. None of that is a reason to leave `dialect` mode. The plugin describes the difference in `wire`, and ChatCLI's built-in client keeps doing the chat.
+
+```json
+"dialect": {
+  "api": "openai-chat",
+  "baseURL": "https://llm.acme.example/v1",
+  "wire": {
+    "endpoints": {"chat": "/chat-completions"},
+    "query": {"api-version": "2026-01"},
+    "body": {
+      "drop": ["stream_options", "messages.*.content.*.cache_control"],
+      "rename": {"max_tokens": "max_completion_tokens"},
+      "set": {"provider": "acme"}
+    }
+  }
+}
+```
+
+| Rule | What it does |
+| --- | --- |
+| `endpoints` | Replaces the path of the `chat` or `countTokens` request. A value starting with `/` is appended to `baseURL`; an absolute `http(s)` URL is used as is. `{model}` becomes the model id |
+| `query` | Adds fixed parameters to every request sent to `baseURL`. `{model}` is replaced in values |
+| `body.drop` | Removes request fields. `*` matches every element of an array or value of an object |
+| `body.rename` | Gives a field another key in the same object |
+| `body.set` | Writes any JSON value at a path, creating the objects on the way |
+
+The body rules run in that order — `drop`, `rename`, `set` — on every JSON request. A path that matches nothing is ignored, so one set of rules can serve models on different formats.
+
+A model can carry its own `wire`, layered over the plugin's. That covers a gateway that routes each model to its own deployment:
+
+```json
+{"id": "gpt-6-eu",
+ "wire": {"endpoints": {"chat": "/deployments/{model}/chat/completions"},
+          "body": {"set": {"model": "gpt-6-deployment-eu"}}}}
+```
+
+Default paths, by format:
+
+| Endpoint | `openai-chat` | `openai-responses` | `anthropic-messages` | `gemini` |
+| --- | --- | --- | --- | --- |
+| `chat` | `/chat/completions` | `/responses` | `/messages` | `/models/{model}:generateContent` |
+| `countTokens` | — | — | `/messages/count_tokens` | `/models/{model}:countTokens` |
+
+<Info>
+`wire` changes what is **sent**, never what is expected back: the answer is still parsed by the built-in client. For that reason the top-level `stream` field cannot be dropped, renamed or set. A backend whose responses differ from the format needs `full` mode.
+</Info>
+
+ChatCLI refuses a plugin whose rules are malformed and names the rule. The HTTP log shows the URL that reached the backend, after the rules, and at `LOG_LEVEL=debug` the body too. `chatcli provider test` prints the resolved URL of each endpoint in the `dialect.wire` check.
+
+<Warning>
+`wire` needs a ChatCLI that applies it. Older versions would ignore the rules and request the default paths, so a plugin built with the Go SDK refuses to start on them with a message naming the host version. A plugin in another language must do the same: fail `initialize` unless the host sent `capabilities.dialectWire: true`.
+</Warning>
+
 ---
 
 ## Build a plugin
@@ -115,7 +172,7 @@ Each listed model can name the built-in model it fronts with an `upstream` entry
     | Interface | Serves |
     | --- | --- |
     | `Provider` (required) | Identity (`Info`) and `Mode` |
-    | `DialectProvider` | Wire format and base URL (`dialect` mode) |
+    | `DialectProvider` | Wire format, base URL and `wire` rules (`dialect` mode) |
     | `Authenticator` | `auth/status`, `auth/login`, `auth/continue`, `auth/token` |
     | `Logouter` | `auth/logout` |
     | `ModelLister` | `models/list` |
@@ -241,7 +298,7 @@ Each listed model can name the built-in model it fronts with an `upstream` entry
     | `auth/login`, `auth/continue` | host → plugin | Step-based login that ends with a credential |
     | `auth/token` | host → plugin | Headers and expiry to attach to requests |
     | `auth/status`, `auth/logout` | host → plugin | Credential state and revocation |
-    | `models/list` | host → plugin | Models with `upstream`, limits, pricing and per-model headers |
+    | `models/list` | host → plugin | Models with `upstream`, limits, pricing, per-model headers and `wire` rules |
     | `chat/send`, `chat/delta` | host ⇄ plugin | Chat (`full` mode) with streamed deltas |
     | `tokens/count` | host → plugin | Exact token counting (optional) |
     | `$/cancelRequest` | both | Abandon an in-flight request |
@@ -305,6 +362,7 @@ Provider plugin conformance: ECHO 1.0.0 (full)
   ✓ auth.token                       1 header(s)
   ✓ auth.status_without_credential
   ✓ models.list                      2 model(s)
+  - dialect.wire                     plugin is not in dialect mode
   ✓ chat.send                        usage in=13 out=7
   ✓ chat.unknown_model
   - chat.tools                       the plugin declares no tool calling
@@ -313,10 +371,10 @@ Provider plugin conformance: ECHO 1.0.0 (full)
   ✓ tokens.count                     13 token(s)
   ✓ lifecycle.exit
   ✓ protocol.stdout_clean
-15 passed, 0 failed, 1 skipped
+15 passed, 0 failed, 2 skipped
 ```
 
-The checks cover lifecycle ordering, version negotiation, name rules, the login state machine, token headers and expiry, model-list sanity (unique ids, valid `upstream`, non-negative limits and prices), chat results, tool calling (a call must name the tool that was offered, with JSON arguments), streaming (the deltas must spell the final text), liveness after a cancelled request, token counting, a clean exit and stdout hygiene.
+The checks cover lifecycle ordering, version negotiation, name rules, the login state machine, token headers and expiry, model-list sanity (unique ids, valid `upstream`, non-negative limits and prices), `wire` rules (well-formed, with the URL each endpoint resolves to for the model under test), chat results, tool calling (a call must name the tool that was offered, with JSON arguments), streaming (the deltas must spell the final text), liveness after a cancelled request, token counting, a clean exit and stdout hygiene.
 
 <Info>
 A check that needs something the run cannot provide is **skipped with a hint**, never failed: `auth.login` asks for `--input` when a prompt field has no value, and a browser or device-code login asks for `--credential-file`.
@@ -360,6 +418,7 @@ The repository ships a working plugin for a real backend at [`pkg/providersdk/ex
       ✓ auth.token                       1 header(s)
       ✓ auth.status_without_credential
       ✓ models.list                      37 model(s)
+      - dialect.wire                     plugin declares no wire rules
       - chat.send                        dialect mode: chat runs through the host's built-in client
       - chat.tools                       dialect mode: chat runs through the host's built-in client
       - chat.stream                      plugin declares no streaming
@@ -367,7 +426,7 @@ The repository ships a working plugin for a real backend at [`pkg/providersdk/ex
       - tokens.count                     plugin declares no tokens/count
       ✓ lifecycle.exit
       ✓ protocol.stdout_clean
-    10 passed, 0 failed, 5 skipped
+    10 passed, 0 failed, 6 skipped
     ```
 
     The chat checks are skipped because in `dialect` mode the chat is ChatCLI's job, not the plugin's. That includes tool calling: ChatCLI sends every tool under a name all providers accept (a letter or `_` first, then letters, digits, `_` and `-`, 64 characters at most) and maps the model's calls back, so a provider with a strict rule for function names works without anything on your side. The number of models depends on your account.
