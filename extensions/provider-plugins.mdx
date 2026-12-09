@@ -228,7 +228,7 @@ Each listed model can name the built-in model it fronts with an `upstream` entry
     While `providersdk.Serve` runs, `os.Stdout` points at stderr, so a stray `fmt.Println` in plugin code ends up in the log instead of corrupting the protocol stream. Use `providersdk.Log(ctx, "info", "…")` for structured log lines.
     </Tip>
 
-    The repository ships a complete reference plugin in `full` mode — login, model list, streaming with cancellation, token counting and logout — at [`pkg/providersdk/examples/echo`](https://github.com/diillson/chatcli/tree/main/pkg/providersdk/examples/echo). It passes every conformance check and is the best starting point.
+    The repository ships a complete reference plugin in `full` mode — login, model list, streaming with cancellation, token counting and logout — at [`pkg/providersdk/examples/echo`](https://github.com/diillson/chatcli/tree/main/pkg/providersdk/examples/echo). It passes every conformance check and is the best starting point for `full` mode. For `dialect` mode against a real backend, see the [Mistral AI example](#complete-example-a-mistral-ai-plugin).
   </Tab>
   <Tab title="Any language">
     The protocol is language-agnostic: JSON-RPC 2.0, one message per line on the plugin's stdin and stdout. When the only sanctioned client for a backend is a Python, Java or Node SDK, write the plugin in that language and call the SDK from it.
@@ -329,6 +329,366 @@ The command exits `0` when nothing failed, `1` when a check failed and `2` on a 
 - name: Provider plugin conformance
   run: chatcli provider test --credential-file "$RUNNER_TEMP/cred.json" ./dist/acme-provider
 ```
+
+---
+
+## Complete example: a Mistral AI plugin
+
+The repository ships a working plugin for a real backend at [`pkg/providersdk/examples/mistral`](https://github.com/diillson/chatcli/tree/main/pkg/providersdk/examples/mistral): Mistral AI's La Plateforme, which speaks the chat completions format. It is about 250 lines in `dialect` mode, and it is the whole path a plugin author walks — build, check, sign, install, log in, chat. All you need is Go and an API key from [console.mistral.ai](https://console.mistral.ai/api-keys).
+
+<Steps>
+  <Step title="Build it">
+    The example lives in the ChatCLI repository and builds into a single binary.
+
+    ```bash
+    git clone https://github.com/diillson/chatcli.git && cd chatcli
+    go build -o mistral-provider ./pkg/providersdk/examples/mistral
+    ```
+  </Step>
+  <Step title="Check it">
+    Run the conformance kit before anything else. The login validates the key against Mistral, so this already talks to the real API:
+
+    ```bash
+    $ chatcli provider test --input api_key="$MISTRAL_API_KEY" ./mistral-provider
+    Provider plugin conformance: MISTRAL 0.1.0 (dialect)
+      ✓ lifecycle.before_initialize
+      ✓ initialize                       MISTRAL 0.1.0 (dialect mode)
+      ✓ protocol.unknown_method
+      ✓ auth.login                       1 step(s)
+      ✓ auth.status
+      ✓ auth.token                       1 header(s)
+      ✓ auth.status_without_credential
+      ✓ models.list                      37 model(s)
+      - chat.send                        dialect mode: chat runs through the host's built-in client
+      - chat.stream                      plugin declares no streaming
+      - chat.cancel                      plugin declares no streaming
+      - tokens.count                     plugin declares no tokens/count
+      ✓ lifecycle.exit
+      ✓ protocol.stdout_clean
+    10 passed, 0 failed, 4 skipped
+    ```
+
+    The chat checks are skipped because in `dialect` mode the chat is ChatCLI's job, not the plugin's. The number of models depends on your account.
+  </Step>
+  <Step title="Sign and install it">
+    A plugin runs only when its signature verifies. Create a signing key once, sign the binary, put the public key beside it and install; the install shows the key's fingerprint and asks you to confirm it.
+
+    ```bash
+    chatcli plugin keygen --output keys
+    chatcli plugin sign --binary mistral-provider --key keys/plugin-signing.key
+    cp keys/plugin-signing.pub mistral-provider.pub
+
+    chatcli provider install ./mistral-provider
+    ```
+  </Step>
+  <Step title="Give it the key">
+    Either log in, which stores the key encrypted in the auth store, or leave it in the environment (your shell, the `.env` file ChatCLI loads, a pod's Secret), which is how a server gets it:
+
+    ```bash
+    # Interactive: paste the key into a hidden field
+    chatcli provider login mistral
+
+    # Or unattended: the plugin declares MISTRAL_API_KEY in authEnv
+    export MISTRAL_API_KEY=…
+
+    chatcli provider list
+    ```
+  </Step>
+  <Step title="Chat">
+    ```bash
+    $ chatcli --provider MISTRAL --model mistral-small-latest -p "Answer in one short sentence: what is the capital of France?"
+    The capital of France is Paris.
+    ```
+
+    From here it behaves like any provider: `/switch` and `/model` list Mistral's models, `LLM_PROVIDER=MISTRAL` with `MISTRAL_MODEL` selects it at startup, and with no model set it serves the first one the plugin lists. Reasoning models such as `mistral-large-latest` work too: ChatCLI reads their reply from the content parts the API returns.
+  </Step>
+</Steps>
+
+### What the example shows
+
+| In the code | What it teaches |
+| - | - |
+| `Mode`, `Dialect` | `dialect` mode on `openai-chat`: ChatCLI's own client does the chat, with streaming, native tools and usage |
+| `Login`, `Continue`, `finishLogin` | A prompt with a secret field, `--input` answered in one step, and a key refused at login when the backend rejects it |
+| `AuthEnv`, `apiKey` | The credential from the declared environment when nothing is stored, and an endpoint override (`MISTRAL_BASE_URL`) |
+| `Token` | The headers ChatCLI attaches to every request |
+| `ListModels`, `fetchModels` | A live model list filtered to chat models, with context windows and `tools` / `vision` capabilities |
+| `httpError` | Upstream statuses mapped to protocol codes: 401/403 → login, 429 with `Retry-After` → backoff, 5xx → failover |
+
+There is no `Logouter`, because Mistral has no endpoint to revoke a key, and capabilities must be truthful. The model list carries no prices, so `/cost` shows token counts without a dollar figure for these models; add `Pricing` to each model to change that. To write a plugin for another backend that speaks one of the four formats, copy this file and change the names, the base URL and `fetchModels`.
+
+<Accordion title="Full source — pkg/providersdk/examples/mistral/main.go" icon="code">
+    ```go
+    // Command mistral is a provider plugin for Mistral AI (La Plateforme): a
+    // complete, working example of a dialect-mode plugin for a real backend.
+    //
+    // The plugin owns three things — the login, the request headers and the
+    // model list — and chatcli talks to the backend with its built-in chat
+    // completions client, so streaming, native tools and usage come for free.
+    //
+    // Build it, check it and use it:
+    //
+    //	go build -o mistral-provider ./pkg/providersdk/examples/mistral
+    //	chatcli provider test --input api_key=$MISTRAL_API_KEY ./mistral-provider
+    //	chatcli provider install ./mistral-provider   # signed, see the docs
+    //	chatcli provider login mistral                # or export MISTRAL_API_KEY
+    //	chatcli --provider MISTRAL -p "Hello"
+    package main
+
+    import (
+    	"context"
+    	"encoding/json"
+    	"errors"
+    	"fmt"
+    	"io"
+    	"net/http"
+    	"os"
+    	"sort"
+    	"strconv"
+    	"strings"
+    	"time"
+
+    	"github.com/diillson/chatcli/pkg/providerproto"
+    	"github.com/diillson/chatcli/pkg/providersdk"
+    )
+
+    const (
+    	defaultBaseURL = "https://api.mistral.ai/v1"
+    	envAPIKey      = "MISTRAL_API_KEY"
+    	envBaseURL     = "MISTRAL_BASE_URL"
+    	credAPIKey     = "api_key"
+    	loginSession   = "api-key"
+    )
+
+    type mistral struct {
+    	baseURL string
+    	http    *http.Client
+    }
+
+    func newMistral() *mistral {
+    	base := strings.TrimRight(strings.TrimSpace(os.Getenv(envBaseURL)), "/")
+    	if base == "" {
+    		base = defaultBaseURL
+    	}
+    	return &mistral{baseURL: base, http: &http.Client{Timeout: 20 * time.Second}}
+    }
+
+    func (*mistral) Info() providerproto.ProviderInfo {
+    	return providerproto.ProviderInfo{
+    		Name:        "MISTRAL",
+    		DisplayName: map[string]string{"en": "Mistral AI", "pt-BR": "Mistral AI"},
+    		Version:     "0.1.0",
+    		Description: map[string]string{
+    			"en":    "Mistral AI models through La Plateforme (api.mistral.ai)",
+    			"pt-BR": "Modelos da Mistral AI pela La Plateforme (api.mistral.ai)",
+    		},
+    	}
+    }
+
+    func (*mistral) Mode() providerproto.Mode { return providerproto.ModeDialect }
+
+    func (m *mistral) Dialect() providerproto.Dialect {
+    	return providerproto.Dialect{API: providerproto.DialectOpenAIChat, BaseURL: m.baseURL}
+    }
+
+    // AuthEnv: the key for unattended hosts (servers, pods) and the endpoint
+    // override for regional or self-hosted deployments.
+    func (*mistral) AuthEnv() []string { return []string{envAPIKey, envBaseURL} }
+
+    // apiKey prefers the stored credential and falls back to the environment.
+    func apiKey(c providerproto.Credential) string {
+    	if k := strings.TrimSpace(c[credAPIKey]); k != "" {
+    		return k
+    	}
+    	return strings.TrimSpace(os.Getenv(envAPIKey))
+    }
+
+    func (*mistral) AuthStatus(_ context.Context, c providerproto.Credential) (providerproto.AuthStatusResult, error) {
+    	if apiKey(c) == "" {
+    		return providerproto.AuthStatusResult{State: providerproto.AuthLoggedOut}, nil
+    	}
+    	return providerproto.AuthStatusResult{State: providerproto.AuthLoggedIn}, nil
+    }
+
+    func (m *mistral) Login(ctx context.Context, p providerproto.AuthLoginParams) (providerproto.AuthStep, error) {
+    	if key := strings.TrimSpace(p.Inputs[credAPIKey]); key != "" {
+    		return m.finishLogin(ctx, key)
+    	}
+    	return providerproto.AuthStep{
+    		Kind:    providerproto.StepPrompt,
+    		Session: loginSession,
+    		Message: map[string]string{
+    			"en":    "Create an API key at https://console.mistral.ai/api-keys",
+    			"pt-BR": "Crie uma chave de API em https://console.mistral.ai/api-keys",
+    		},
+    		Fields: []providerproto.PromptField{{
+    			ID:     credAPIKey,
+    			Label:  map[string]string{"en": "Mistral API key", "pt-BR": "Chave de API da Mistral"},
+    			Secret: true,
+    		}},
+    	}, nil
+    }
+
+    func (m *mistral) Continue(ctx context.Context, p providerproto.AuthContinueParams) (providerproto.AuthStep, error) {
+    	if p.Session != loginSession {
+    		return providerproto.AuthStep{}, providerproto.NewError(providerproto.ErrCodeInvalidParams, "unknown login session")
+    	}
+    	key := strings.TrimSpace(p.Inputs[credAPIKey])
+    	if key == "" {
+    		return providerproto.AuthStep{}, providerproto.NewError(providerproto.ErrCodeAuthRequired, "an API key is required")
+    	}
+    	return m.finishLogin(ctx, key)
+    }
+
+    // finishLogin rejects a key the backend refuses. A backend that cannot be
+    // reached does not block the login: the key is checked again on first use.
+    func (m *mistral) finishLogin(ctx context.Context, key string) (providerproto.AuthStep, error) {
+    	if _, err := m.fetchModels(ctx, key); err != nil {
+    		var perr *providerproto.Error
+    		if errors.As(err, &perr) && perr.Code == providerproto.ErrCodeAuthRequired {
+    			return providerproto.AuthStep{}, err
+    		}
+    		providersdk.Log(ctx, "warn", "could not verify the API key now: "+err.Error())
+    	}
+    	return providerproto.AuthStep{
+    		Kind:       providerproto.StepDone,
+    		Credential: providerproto.Credential{credAPIKey: key},
+    	}, nil
+    }
+
+    func (*mistral) Token(_ context.Context, c providerproto.Credential) (providerproto.AuthTokenResult, error) {
+    	key := apiKey(c)
+    	if key == "" {
+    		return providerproto.AuthTokenResult{}, providerproto.NewError(providerproto.ErrCodeAuthRequired, "not logged in to Mistral")
+    	}
+    	return providerproto.AuthTokenResult{Headers: map[string]string{"Authorization": "Bearer " + key}}, nil
+    }
+
+    func (m *mistral) ListModels(ctx context.Context, c providerproto.Credential) ([]providerproto.Model, error) {
+    	key := apiKey(c)
+    	if key == "" {
+    		return nil, providerproto.NewError(providerproto.ErrCodeAuthRequired, "not logged in to Mistral")
+    	}
+    	return m.fetchModels(ctx, key)
+    }
+
+    // apiModel is one entry of GET /v1/models.
+    type apiModel struct {
+    	ID               string `json:"id"`
+    	Name             string `json:"name"`
+    	MaxContextLength int    `json:"max_context_length"`
+    	Capabilities     *struct {
+    		CompletionChat  bool `json:"completion_chat"`
+    		FunctionCalling bool `json:"function_calling"`
+    		Vision          bool `json:"vision"`
+    	} `json:"capabilities"`
+    }
+
+    func (m *mistral) fetchModels(ctx context.Context, key string) ([]providerproto.Model, error) {
+    	req, err := http.NewRequestWithContext(ctx, http.MethodGet, m.baseURL+"/models", nil)
+    	if err != nil {
+    		return nil, providerproto.NewError(providerproto.ErrCodeBadRequest, err.Error())
+    	}
+    	req.Header.Set("Authorization", "Bearer "+key)
+    	req.Header.Set("Accept", "application/json")
+
+    	resp, err := m.http.Do(req)
+    	if err != nil {
+    		if ctx.Err() != nil {
+    			return nil, providerproto.NewError(providerproto.ErrCodeCancelled, "cancelled")
+    		}
+    		return nil, providerproto.NewError(providerproto.ErrCodeUnavailable, "Mistral API unreachable: "+err.Error())
+    	}
+    	defer resp.Body.Close()
+    	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+    	if err != nil {
+    		return nil, providerproto.NewError(providerproto.ErrCodeUnavailable, "reading the Mistral response: "+err.Error())
+    	}
+    	if resp.StatusCode != http.StatusOK {
+    		return nil, httpError(resp, body)
+    	}
+
+    	var payload struct {
+    		Data []apiModel `json:"data"`
+    	}
+    	if err := json.Unmarshal(body, &payload); err != nil {
+    		return nil, providerproto.NewError(providerproto.ErrCodeUnavailable, "unexpected Mistral response: "+err.Error())
+    	}
+
+    	seen := make(map[string]bool, len(payload.Data))
+    	models := make([]providerproto.Model, 0, len(payload.Data))
+    	for _, am := range payload.Data {
+    		// Embedding, moderation and OCR models share the listing; keep chat ones.
+    		if am.ID == "" || seen[am.ID] || (am.Capabilities != nil && !am.Capabilities.CompletionChat) {
+    			continue
+    		}
+    		seen[am.ID] = true
+    		model := providerproto.Model{ID: am.ID, ContextWindow: max(am.MaxContextLength, 0)}
+    		if am.Name != "" && am.Name != am.ID {
+    			model.DisplayName = am.Name
+    		}
+    		if am.Capabilities != nil {
+    			if am.Capabilities.FunctionCalling {
+    				model.Capabilities = append(model.Capabilities, "tools")
+    			}
+    			if am.Capabilities.Vision {
+    				model.Capabilities = append(model.Capabilities, "vision")
+    			}
+    		}
+    		models = append(models, model)
+    	}
+    	sort.Slice(models, func(i, j int) bool { return models[i].ID < models[j].ID })
+    	return models, nil
+    }
+
+    // httpError maps an upstream status to the protocol code that drives the
+    // host's reaction (re-login, backoff, failover).
+    func httpError(resp *http.Response, body []byte) *providerproto.Error {
+    	code := providerproto.ErrCodeBadRequest
+    	switch {
+    	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
+    		code = providerproto.ErrCodeAuthRequired
+    	case resp.StatusCode == http.StatusTooManyRequests:
+    		code = providerproto.ErrCodeRateLimited
+    	case resp.StatusCode >= 500:
+    		code = providerproto.ErrCodeUnavailable
+    	}
+    	perr := providerproto.NewError(code, fmt.Sprintf("Mistral API returned %d: %s", resp.StatusCode, upstreamMessage(body)))
+    	perr.Data = &providerproto.ErrorData{HTTPStatus: resp.StatusCode}
+    	if secs, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil && secs > 0 {
+    		perr.Data.RetryAfterMs = secs * 1000
+    	}
+    	return perr
+    }
+
+    func upstreamMessage(body []byte) string {
+    	var e struct {
+    		Message string `json:"message"`
+    		Detail  string `json:"detail"`
+    	}
+    	if json.Unmarshal(body, &e) == nil {
+    		if e.Message != "" {
+    			return e.Message
+    		}
+    		if e.Detail != "" {
+    			return e.Detail
+    		}
+    	}
+    	text := strings.TrimSpace(string(body))
+    	if len(text) > 200 {
+    		text = text[:200]
+    	}
+    	return text
+    }
+
+    func main() {
+    	if err := providersdk.Serve(context.Background(), newMistral()); err != nil {
+    		fmt.Fprintln(os.Stderr, err)
+    		os.Exit(1)
+    	}
+    }
+    ```
+</Accordion>
 
 ---
 
