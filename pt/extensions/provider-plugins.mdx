@@ -18,6 +18,9 @@ Um plugin de provider se comporta como um provider embutido: ele aparece no `/sw
     ```bash
     chatcli provider install https://releases.example.com/acme-provider
     chatcli provider list
+
+    # Sem terminal (CI, imagem de servidor): confirme o fingerprint que o publicador divulga
+    chatcli provider install https://releases.example.com/acme-provider --trust SHA512:…
     ```
 
     Os plugins ficam em `~/.chatcli/providers/` e iniciam junto com o ChatCLI, sob a mesma política de assinatura dos plugins de tool: uma chave em que você ou seu administrador confiam, ou `CHATCLI_ALLOW_UNSIGNED_PLUGINS=true` com a janela de quarentena quando ela estiver configurada.
@@ -29,7 +32,7 @@ Um plugin de provider se comporta como um provider embutido: ele aparece no `/sw
     chatcli provider login acme --input client_id=… --input client_secret=…
     ```
 
-    A credencial fica cifrada no cofre de autenticação, sob `plugin:ACME`. Um plugin que não exige login fica disponível na hora.
+    A credencial fica cifrada no cofre de autenticação, sob `plugin:ACME`. Um plugin que não exige login fica disponível na hora, e também um que encontra a credencial nas variáveis de ambiente que declara (`authEnv`, por exemplo `ACME_API_KEY`): o `chatcli provider list` e o `/auth status` passam a mostrá-lo como logado com a credencial do ambiente.
   </Step>
   <Step title="Use">
     Escolha como qualquer provider: a paleta do `/switch`, `/provider ACME`, `--provider ACME` ou `LLM_PROVIDER=ACME` com `ACME_MODEL=<modelo>`. O `/model` (ou `/models`) lista os modelos do plugin; quando o backend está fora do ar, a última lista que ele devolveu continua disponível, marcada como `[catalog]`. `ACME_MAX_TOKENS` limita a saída como qualquer variável `*_MAX_TOKENS`.
@@ -46,7 +49,7 @@ Um plugin de provider se comporta como um provider embutido: ele aparece no `/sw
     Um plugin herda só o que um processo precisa para rodar e para chegar à rede a partir de uma máquina corporativa — `PATH`, `HOME`, variáveis de idioma e de diretório temporário, `HTTP(S)_PROXY`/`NO_PROXY` e bundles de CA (`SSL_CERT_FILE`, `CHATCLI_CA_BUNDLE`, …) — mais as variáveis que ele declara em `authEnv`. As chaves de outros providers nunca chegam a ele.
   </Accordion>
   <Accordion title="Status e logout" icon="user-check">
-    O `/auth status` lista cada plugin com o estado do login. `/auth logout acme` ou `chatcli provider logout acme` revoga a credencial no backend (quando o plugin suporta) e a apaga localmente; o provider sai do `/switch` até o próximo login.
+    O `/auth status` lista cada plugin com o estado do login. `/auth logout acme` ou `chatcli provider logout acme` revoga a credencial no backend (quando o plugin suporta) e a apaga localmente; o provider sai do `/switch` até o próximo login. Um plugin que está atendendo com a credencial das variáveis de ambiente não tem nada guardado para apagar: o logout avisa, e o provider continua disponível até essas variáveis serem removidas.
   </Accordion>
   <Accordion title="Quarentena" icon="hourglass-half">
     Plugins de provider têm o próprio estado de quarentena, então um plugin de tool e um de provider com o mesmo nome de arquivo nunca reiniciam a janela um do outro. O `chatcli plugin quarantine` (e o `/plugin quarantine`) lista os dois e libera um nome onde ele estiver retido.
@@ -158,6 +161,7 @@ Cada modelo listado pode indicar o modelo embutido que ele representa com uma en
     	return providerproto.AuthStatusResult{State: providerproto.AuthLoggedIn}, nil
     }
 
+    // Descreva os campos; o host os preenche com os valores de --input ou pergunta à pessoa.
     func (acme) Login(context.Context, providerproto.AuthLoginParams) (providerproto.AuthStep, error) {
     	return providerproto.AuthStep{Kind: providerproto.StepPrompt, Session: "login", Fields: []providerproto.PromptField{
     		{ID: "client_id", Label: map[string]string{"en": "Client ID"}},
@@ -195,6 +199,31 @@ Cada modelo listado pode indicar o modelo embutido que ele representa com uma en
     }
     ```
 
+    **Login sem pessoa.** O `chatcli provider login acme --input client_id=… --input client_secret=…` responde o passo de prompt pelo plugin: o host casa cada `--input` com o `id` de um campo e só pergunta a uma pessoa o que faltar, então o `Login` acima não precisa de mais código. Os mesmos valores também chegam em `AuthLoginParams.Inputs`, para um plugin que prefira concluir o login num passo só.
+
+    **Credenciais pelo ambiente.** Um plugin implantado num servidor ou num pod costuma receber uma chave de API numa variável, e não por um login. Declare a variável com `AuthEnvDeclarer` e trate-a como a credencial sempre que a guardada vier vazia — em `AuthStatus`, `Token`, `ListModels` e `Chat`:
+
+    ```go
+    func (acme) AuthEnv() []string { return []string{"ACME_API_KEY"} }
+
+    // A credencial guardada vence; sem ela, o ambiente declarado é a credencial.
+    func apiKey(c providerproto.Credential) string {
+    	if k := c["api_key"]; k != "" {
+    		return k
+    	}
+    	return os.Getenv("ACME_API_KEY")
+    }
+
+    func (acme) AuthStatus(_ context.Context, c providerproto.Credential) (providerproto.AuthStatusResult, error) {
+    	if apiKey(c) == "" {
+    		return providerproto.AuthStatusResult{State: providerproto.AuthLoggedOut}, nil
+    	}
+    	return providerproto.AuthStatusResult{State: providerproto.AuthLoggedIn}, nil
+    }
+    ```
+
+    Quando uma variável declarada está definida, o ChatCLI chama `auth/status` uma vez na inicialização, com a credencial vazia; a resposta `logged_in` deixa o provider disponível sem login. Só o plugin sabe dizer — uma variável declarada pode ser um endpoint, e não um segredo.
+
     <Tip>
     Enquanto `providersdk.Serve` roda, `os.Stdout` aponta para o stderr, então um `fmt.Println` perdido no código do plugin vai para o log em vez de corromper o protocolo. Use `providersdk.Log(ctx, "info", "…")` para linhas de log estruturadas.
     </Tip>
@@ -230,8 +259,8 @@ Cada modelo listado pode indicar o modelo embutido que ele representa com uma en
   <Accordion title="Nomes de provider são únicos e nunca usam o nome de um embutido" icon="signature">
     O nome precisa casar com `^[A-Z][A-Z0-9_]{1,31}$` e nunca pode ser o nome de um provider embutido (`OPENAI`, `CLAUDEAI`, `BEDROCK`, …). É o valor que o usuário passa em `LLM_PROVIDER` e no `/switch`.
   </Accordion>
-  <Accordion title="O shutdown respeita a ordem de chegada" icon="power-off">
-    Requisições que **chegaram** antes do `shutdown` ainda são atendidas; as posteriores falham com `-32600`. Depois do `exit`, o processo encerra com status 0.
+  <Accordion title="O ciclo de vida respeita a ordem de chegada" icon="power-off">
+    Uma requisição que chega antes do `initialize` falha com `-32600`; uma que chega depois é atendida, mesmo que o host não tenha esperado a resposta do `initialize`. Requisições que **chegaram** antes do `shutdown` ainda são atendidas; as posteriores falham com `-32600`. Depois do `exit`, o processo encerra com status 0.
   </Accordion>
   <Accordion title="Os códigos de erro guiam a reação do ChatCLI" icon="triangle-exclamation">
     | Código | Significado | Reação do ChatCLI |
@@ -291,6 +320,8 @@ As checagens cobrem a ordem do ciclo de vida, a negociação de versão, as regr
 <Info>
 Uma checagem que precisa de algo que a execução não tem é **pulada com uma dica**, nunca reprovada: `auth.login` pede `--input` quando um campo do prompt não tem valor, e um login por navegador ou por device code pede `--credential-file`.
 </Info>
+
+A `auth.status_without_credential` exige `logged_out` quando o plugin não tem credencial nenhuma. Se uma das variáveis que o plugin declara em `authEnv` estiver definida no shell que roda o teste, `logged_in` é a resposta certa e a checagem passa, citando a variável.
 
 O comando sai com `0` quando nada falhou, `1` quando alguma checagem falhou e `2` em erro de uso, então o repositório de um plugin pode usá-lo como gate no CI:
 
