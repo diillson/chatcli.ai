@@ -110,9 +110,14 @@ chatcli daemon
   jobs     : 4 active, queue=2
   wal segs : 11
   clients  : 0
+  model    : ANTHROPIC / claude-sonnet-5-5
 ```
 
-**Stop the daemon:** `chatcli daemon stop` — pending jobs stay in the WAL and resume on the next start.
+The daemon is a whole chatcli without a terminal: agent tasks (`/run`, `/coder`, `agent:`), prompts (`llm:`), shell commands and slash commands fire there exactly as they do inside an open session, under the same security policy. The `model` line names what agent tasks and prompts run on; the daemon follows the model you switch to in the interactive session.
+
+From inside a session, `/jobs daemon start` does the same and moves the session onto the daemon; an agent can do it too (`@scheduler` `daemon`), so "keep this running in the background" is one request.
+
+**Stop the daemon:** `chatcli daemon stop` (or `/jobs daemon stop`) — pending jobs stay in the WAL. The sessions that were its clients run the jobs themselves again, while they stay open.
 
 </Tab>
 </Tabs>
@@ -312,7 +317,7 @@ Durations accept `30s`, `5m`, `2h`, `1d`, `"10 min"`, `"2 hours"`. A duration, n
             [--older-than D] [--name N] [--mine] [--yes]
                               # drop finished jobs from history (preview first, --yes deletes)
 
-/jobs daemon                  # daemon or in-process status
+/jobs daemon [start|stop|restart]   # daemon status, or start/stop it from here
 /jobs gc                      # force snapshot + WAL GC
 ```
 
@@ -338,12 +343,33 @@ chatcli daemon start [--detach] [--socket <path>]
 chatcli daemon stop  [--socket <path>]
 chatcli daemon status [--socket <path>]
 chatcli daemon ping  [--socket <path>]
-chatcli daemon install    # print systemd/launchd template
+chatcli daemon install    # print the service unit for this OS
 ```
 
-- **`--detach`** re-execs with `setsid` (Unix) / `CREATE_NEW_PROCESS_GROUP` (Windows), freeing the terminal. Log goes to `<socket_dir>/daemon.log`.
+- **`--detach`** re-execs with `setsid` (Unix) / `CREATE_NEW_PROCESS_GROUP` (Windows), freeing the terminal. Log goes to `<socket_dir>/daemon.log`. If the daemon dies while booting, the command says why (the last line of that log) instead of timing out.
+- `start` boots the providers, MCP servers and the security policy, like any chatcli. `stop`, `status`, `ping` and `install` boot nothing.
 - The interactive CLI auto-detects a daemon on the configured socket and becomes a **thin client** — `/schedule`, `/wait`, `/jobs` round-trip over IPC.
 - Stale sockets (dead process) are cleaned automatically before `start`.
+
+### One process runs the jobs
+
+Every chatcli of a user shares one job store, and only one process may run it — otherwise a job would fire twice.
+
+- With no daemon, an open session runs the jobs itself.
+- When a daemon starts, it first claims the store and waits for the open sessions to hand the jobs over. Each session notices within a couple of seconds, lets what is running finish (up to 15s; the rest stays in the store and is replayed by the daemon), and becomes a client of the daemon.
+- If a session does not yield within 45s, the daemon does **not** start and names the process that is holding the jobs. Nothing runs twice.
+- When the daemon stops, the next scheduler command of each session brings its in-process scheduler back.
+
+The hand-over is tracked in `~/.chatcli/scheduler/executors/` — one small record per process that runs jobs, removed when the process leaves and ignored when the process is gone.
+
+### From inside a session
+
+```bash
+/jobs daemon                  # is a daemon up? on which model?
+/jobs daemon start            # start it and move this session onto it
+/jobs daemon stop             # stop it; this session runs the jobs again
+/jobs daemon restart
+```
 
 ### IPC protocol
 
@@ -354,15 +380,15 @@ UNIX socket with 4-byte length-prefix + JSON payload frames. Kinds:
 
 **Durability** is identical to in-process: WAL fsync before admit, periodic snapshot, replay on boot.
 
-### systemd / launchd
+### Service unit (launchd / systemd / Windows)
 
-`chatcli daemon install` prints a template ready to paste into `/etc/systemd/system/chatcli-scheduler.service` or `~/Library/LaunchAgents/`.
+`chatcli daemon install` prints the unit that keeps the daemon running across logins and reboots, for the system it runs on: a launchd agent on macOS (`~/Library/LaunchAgents/ai.chatcli.scheduler.plist`), a systemd **user** unit on Linux (`~/.config/systemd/user/chatcli-scheduler.service`), a logon scheduled task on Windows. The daemon runs as you, never as root: it reads your chatcli state and runs your jobs. The command prints and installs nothing — the comments at the top of the unit say where to save it and how to enable it.
 
 ---
 
 ## `@scheduler` — tool for agents
 
-Inside the ReAct loop, the agent can call `@scheduler` with 7 subcommands. This lets agents plan their own pauses autonomously.
+Inside the ReAct loop, the agent can call `@scheduler` with 9 subcommands. This lets agents plan their own pauses autonomously.
 
 ```xml
 <tool_call name="@scheduler" args='{
@@ -389,6 +415,7 @@ Subcommands:
 | `pause` | `{id, reason?}` — holds a pending/blocked/waiting job out of the queue (a running one must be cancelled) | `{ok, job_id, status: paused}` |
 | `resume` | `{id}` — puts a paused job back in the queue | `{ok, job_id, status: pending}` |
 | `clear` | `{filter?: {statuses, name_substr}, older_than?}` — drops **finished** jobs from history; live jobs are never touched, and an agent clears only its own | `{ok, removed: [...]}` |
+| `daemon` | `{action: "status" \| "start" \| "stop" \| "restart"}` — the detached process that keeps the jobs firing after the terminal closes; `status` is the default and changes nothing | `{ok, message, daemon: {running, in_process, socket, stats}}` |
 
 <Tip>
 Agent owner is preserved automatically — `filter.owner == OwnerAgent` by default in `list`, and agents can only cancel jobs they created (or jobs of child workers).

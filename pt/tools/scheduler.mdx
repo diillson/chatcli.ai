@@ -110,9 +110,14 @@ chatcli daemon
   jobs     : 4 active, queue=2
   wal segs : 11
   clients  : 0
+  model    : ANTHROPIC / claude-sonnet-5-5
 ```
 
-**Parar o daemon:** `chatcli daemon stop` — jobs pendentes ficam no WAL e serão retomados no próximo start.
+O daemon é um chatcli inteiro sem terminal: tarefas de agente (`/run`, `/coder`, `agent:`), prompts (`llm:`), comandos de shell e comandos slash disparam nele exatamente como dentro de uma sessão aberta, sob a mesma política de segurança. A linha `model` diz em que modelo as tarefas de agente e os prompts rodam; o daemon acompanha o modelo para o qual você troca na sessão interativa.
+
+De dentro de uma sessão, `/jobs daemon start` faz o mesmo e move a sessão para o daemon; um agente também consegue (`@scheduler` `daemon`), então "deixa isso rodando em segundo plano" é um pedido só.
+
+**Parar o daemon:** `chatcli daemon stop` (ou `/jobs daemon stop`) — jobs pendentes ficam no WAL. As sessões que eram clientes dele voltam a rodar os jobs por conta própria, enquanto estiverem abertas.
 
 </Tab>
 </Tabs>
@@ -312,7 +317,7 @@ Durações aceitam `30s`, `5m`, `2h`, `1d`, `"10 min"`, `"2 horas"`. Duração, 
             [--older-than D] [--name N] [--mine] [--yes]
                               # remove jobs finalizados do histórico (prévia primeiro, --yes remove)
 
-/jobs daemon                  # status do daemon ou in-process
+/jobs daemon [start|stop|restart]   # status do daemon, ou inicia/para daqui
 /jobs gc                      # força snapshot + WAL garbage collection
 ```
 
@@ -338,12 +343,33 @@ chatcli daemon start [--detach] [--socket <path>]
 chatcli daemon stop  [--socket <path>]
 chatcli daemon status [--socket <path>]
 chatcli daemon ping  [--socket <path>]
-chatcli daemon install    # imprime template systemd/launchd
+chatcli daemon install    # imprime a unidade de serviço deste SO
 ```
 
-- **`--detach`** faz re-exec com `setsid` (Unix) / `CREATE_NEW_PROCESS_GROUP` (Windows), libera o terminal. Log vai para `<socket_dir>/daemon.log`.
+- **`--detach`** faz re-exec com `setsid` (Unix) / `CREATE_NEW_PROCESS_GROUP` (Windows), libera o terminal. Log vai para `<socket_dir>/daemon.log`. Se o daemon morrer durante a inicialização, o comando diz o motivo (a última linha desse log) em vez de estourar o tempo.
+- `start` sobe os providers, os servidores MCP e a política de segurança, como qualquer chatcli. `stop`, `status`, `ping` e `install` não sobem nada.
 - O CLI interativo auto-detecta um daemon na socket configurada e vira **thin client** — `/schedule`, `/wait`, `/jobs` round-trip por IPC.
 - Stale sockets (processo morto) são limpos automaticamente antes de `start`.
+
+### Um processo roda os jobs
+
+Todo chatcli de um usuário compartilha um único armazenamento de jobs, e só um processo pode rodá-lo — senão um job dispararia duas vezes.
+
+- Sem daemon, uma sessão aberta roda os jobs ela mesma.
+- Quando um daemon inicia, ele primeiro reivindica o armazenamento e espera as sessões abertas entregarem os jobs. Cada sessão percebe em poucos segundos, deixa terminar o que está rodando (até 15s; o resto fica no armazenamento e é reexecutado pelo daemon) e vira cliente do daemon.
+- Se uma sessão não ceder em 45s, o daemon **não** inicia e diz qual processo está segurando os jobs. Nada roda duas vezes.
+- Quando o daemon para, o próximo comando de agendamento de cada sessão traz o scheduler in-process de volta.
+
+A passagem é registrada em `~/.chatcli/scheduler/executors/` — um registro pequeno por processo que roda jobs, removido quando o processo sai e ignorado quando o processo não existe mais.
+
+### De dentro de uma sessão
+
+```bash
+/jobs daemon                  # há um daemon de pé? em qual modelo?
+/jobs daemon start            # inicia e move esta sessão para ele
+/jobs daemon stop             # para; esta sessão volta a rodar os jobs
+/jobs daemon restart
+```
 
 ### Protocolo IPC
 
@@ -354,15 +380,15 @@ Socket UNIX com frames de 4-byte length-prefix + JSON payload. Kinds suportados:
 
 **Durabilidade** é idêntica ao in-process: WAL fsync antes de admitir, snapshot periódico, replay on boot.
 
-### systemd / launchd
+### Unidade de serviço (launchd / systemd / Windows)
 
-`chatcli daemon install` imprime um template pronto para colar em `/etc/systemd/system/chatcli-scheduler.service` ou `~/Library/LaunchAgents/`.
+`chatcli daemon install` imprime a unidade que mantém o daemon rodando entre logins e reinícios, para o sistema em que roda: um agente launchd no macOS (`~/Library/LaunchAgents/ai.chatcli.scheduler.plist`), uma unidade systemd **de usuário** no Linux (`~/.config/systemd/user/chatcli-scheduler.service`), uma tarefa agendada de logon no Windows. O daemon roda como você, nunca como root: ele lê o seu estado do chatcli e roda os seus jobs. O comando imprime e não instala nada — os comentários no topo da unidade dizem onde salvar e como habilitar.
 
 ---
 
 ## `@scheduler` — tool para agents
 
-Dentro do ReAct loop, o agent pode chamar `@scheduler` com 7 subcomandos. Isso permite agents plancjar pausas autônomas.
+Dentro do ReAct loop, o agent pode chamar `@scheduler` com 9 subcomandos. Isso permite agents plancjar pausas autônomas.
 
 ```xml
 <tool_call name="@scheduler" args='{
@@ -389,6 +415,7 @@ Subcomandos:
 | `pause` | `{id, reason?}` — segura um job pending/blocked/waiting fora da fila (um em execução precisa ser cancelado) | `{ok, job_id, status: paused}` |
 | `resume` | `{id}` — devolve um job pausado à fila | `{ok, job_id, status: pending}` |
 | `clear` | `{filter?: {statuses, name_substr}, older_than?}` — remove jobs **finalizados** do histórico; jobs vivos nunca são tocados, e um agent só limpa os próprios | `{ok, removed: [...]}` |
+| `daemon` | `{action: "status" \| "start" \| "stop" \| "restart"}` — o processo destacado que mantém os jobs disparando depois que o terminal fecha; `status` é o padrão e não muda nada | `{ok, message, daemon: {running, in_process, socket, stats}}` |
 
 <Tip>
 Owner do agent é preservado automaticamente — `filter.owner == OwnerAgent` por default no `list`, e agents só podem cancelar jobs que criaram (ou jobs de workers filhos).
