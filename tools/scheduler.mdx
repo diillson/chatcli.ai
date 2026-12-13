@@ -8,7 +8,7 @@ icon: "clock"
 The **Scheduler** (codename **Chronos**) is ChatCLI's durable automation layer. It lets you:
 
 <Tip>
-For an agent task that repeats (a daily digest, a monitor that reports changes), see [Bots](/tools/bots): the same engine with a name, tools, chat delivery and memory, created with `/bot` or by asking.
+For an agent task that repeats (a daily digest, a monitor that reports changes), see [Bots](/tools/bots): the same engine with a name, tools, delivery (a chat, a file, an API, a database) and memory, created with `/bot` or by asking.
 </Tip>
 
 - **Schedule actions** by absolute time, relative delay, cron or interval.
@@ -190,7 +190,8 @@ Seven action types:
 | `--tools` | name (repeatable, comma-separated) | Session tools the agent run may call: `@websearch`, `mcp_<tool>`, `mcp:<server>`, `mcp` |
 | `--model` | model name, or `PROVIDER:model` | The model an `agent:`, slash-command or `llm:` action runs on, instead of the one the session (or the daemon) is on. `--provider P --model M` is the same as `--model P:M` |
 | `--fallback` | model (repeatable, up to 3) | Models tried, in order, when the one before is refused by its provider (no credit, credentials refused, unknown model, rate limit, provider down) |
-| `--deliver` | `platform[:chat_id]` (repeatable) | Send the result to a chat |
+| `--deliver` | `platform[:chat_id]`, `file:`, `https://`, `sqlite:`, `redis://`, `dynamodb://`, `mongodb://`, `plugin:` (repeatable) | Send the result to a chat, a file, an API or a database |
+| `--deliver-header` | `"Name: value"` (repeatable) | A header for the HTTP targets; a secret is written `${CHATCLI_DELIVER_NAME}` |
 | `--deliver-on` | `always\|success\|failure\|change` | When to deliver (default `always`) |
 | `--keep-going` | — | A recurring job survives a failed run and fires again at its next time |
 | `--recall` | 0–10 | An agent run is shown the job's last N results, so a recurring job can tell what is new |
@@ -258,6 +259,50 @@ A scheduled agent run starts with the engine's own tools: files, search, shell, 
 - **Delivery never changes how the job ends.** A message that cannot be sent is recorded on the execution (`/jobs show`, `/jobs logs` print `delivery: sent to telegram; not sent to slack:C1 (…)`), logged, published as `job.delivery_failed` and counted in `chatcli_scheduler_deliveries_total`.
 - Messages are cut at 3,500 characters; the whole output stays in the job's history.
 - Any action can deliver, not only agent runs: `--do "shell: df -h /"` with `--deliver telegram` works the same way.
+
+### Deliver the result to a file, an API or a database
+
+A `--deliver` target can also be a **sink**, alone or beside the chats. A sink receives the result as a record and stores it in its own shape.
+
+```bash
+/schedule pr-digest --cron "0 18 * * 1-5" --do "/run summarize today's pull requests" \
+  --tools mcp:github \
+  --deliver file:~/reports/pr-digest.jsonl \
+  --deliver https://api.example.com/ingest --deliver-header "Authorization: Bearer ${CHATCLI_DELIVER_API_TOKEN}" \
+  --deliver telegram
+```
+
+| Target | Where the result goes |
+|---|---|
+| `file:~/out.jsonl` | A file, created owner-only. The extension picks the shape: `.jsonl` / `.ndjson` one JSON record per line; `.csv` one row per result (header once); `.json` the latest record alone, replaced atomically; anything else a text block per result |
+| `https://host/path` | An HTTP API: the record is POSTed as JSON; any 2xx is a delivery. Headers come from `--deliver-header "Name: value"` (repeatable; `none` on edit removes them) |
+| `sqlite:~/bots.db#table` | A SQLite table, created when missing (default `bot_results`): one row per result |
+| `redis://host:6379/0#list:key` | Redis: a list (`RPUSH`, the default), `#stream:key` (`XADD`), `#channel:name` (`PUBLISH`) or `#key:name` (`SET`, the latest). With no key, the list `chatcli:results:<job>`. `rediss://` for TLS |
+| `dynamodb://table?region=us-east-1` | Amazon DynamoDB: one item per result. Partition key `pk` = the job's name, sort key `sk` = finish time + run (`?pk=` / `?sk=` name other attributes; a table with a partition key alone keeps the latest per job). `?profile=` picks an AWS profile; `?endpoint=` points at DynamoDB Local. Credentials: the AWS default chain |
+| `mongodb://user:pass@host/db#collection` | MongoDB, Atlas (`mongodb+srv://`) and Amazon DocumentDB: one document per result, with real dates. Default database `chatcli`, default collection `bot_results`. The rest of the address is the driver's (TLS, CA file, replica set). Retryable writes are off unless the address sets `retryWrites` |
+| `plugin:name[:argument]` | An installed [plugin](/extensions/plugin-system#delivery-sink-plugins): the open door for any other database, queue or system |
+
+**The record** every sink gets:
+
+```json
+{
+  "job": "pr-digest", "job_id": "a52a034743ed9647", "run": "mxm2yps2", "attempt": 1,
+  "outcome": "success",
+  "started_at": "2026-12-13T18:00:00Z", "finished_at": "2026-12-13T18:00:11Z", "duration_ms": 11030,
+  "model": "CLAUDEAI:claude-sonnet-5-5",
+  "result": "3 pull requests opened today: …",
+  "delivered_at": "2026-12-13T18:00:11Z",
+  "text": "[pr-digest]\n3 pull requests opened today: …"
+}
+```
+
+`result` is the whole answer; `error` appears on a failed run; `text` is the message a chat would get, which is the field incoming webhooks of chat tools read.
+
+**Secrets stay out of the job.** Write a secret as `${CHATCLI_DELIVER_NAME}`, in a target or in a header: the job stores the reference, and the value is read from the environment of the process that runs the job (the daemon, when it is the one running) at the moment the result is sent. Only variables that start with `CHATCLI_DELIVER_` can be named, so a job cannot be made to send out any other variable. A variable that is not set fails that delivery, by name. `/jobs show`, `/bot show`, the logs, the trail and the tool replies hide the password of a URL and show header names, never values; `/config scheduler` lists which of these variables are set.
+
+**Where a job may write.** A job writes with nobody watching, so paths are checked when the job is created and again on every write: absolute or under `~/`, never a credential location (`~/.ssh`, `~/.aws`, …), ChatCLI's own state, a system directory, a symbolic link or a directory. HTTP targets go through the same guarded client as the web tools (cloud metadata and link-local addresses are refused, redirects are re-checked); Redis refuses link-local addresses too.
+
+Each target leaves its own step in the [trail](#observability), `sent` or `failed` with the reason. `--deliver-on` and `[SILENT]` apply to sinks exactly as to chats. A process that cannot send to a chat still delivers to the sinks.
 
 ### A recurring job that survives a failed run
 
@@ -420,7 +465,7 @@ Wherever a command takes `<id>` it also takes the **job name** or the **start of
 | `--do` | The action. Tools and skills follow the job when the new action can use them |
 | `--description` | The description |
 | `--tools`, `--skill` | The agent run's tools and skills (repeatable; `none` removes them) |
-| `--deliver`, `--deliver-on` | The chat targets (repeatable; `none` stops delivering) and when to deliver |
+| `--deliver`, `--deliver-on`, `--deliver-header` | The targets, chats and sinks (repeatable; `none` stops delivering), when to deliver, and the headers of the HTTP targets (`none` removes them) |
 | `--model`, `--provider`, `--fallback` | The model the action runs on and its fallbacks (`none` goes back to the session's model, or removes the fallbacks) |
 | `--timeout`, `--max-retries` | The action timeout and the retry count (`0` = no retries) |
 | `--i-know` / `--no-i-know` | Grant or withdraw the shell pre-authorization |
@@ -439,7 +484,7 @@ Wherever a command takes `<id>` it also takes the **job name** or the **start of
 Autocomplete (press Tab) suggests:
 - Subcommands (`list`, `show`, `cancel`, `wait`, …)
 - Live job IDs and names for `show`/`cancel`/`pause`/`resume`/`edit`/`run`/`logs`/`wait`
-- The flags of `/jobs edit` and their values (MCP servers and builtins for `--tools`, chat platforms for `--deliver`, the modes of `--deliver-on`)
+- The flags of `/jobs edit` and their values (MCP servers and builtins for `--tools`, chat platforms and sink schemes for `--deliver`, the modes of `--deliver-on`)
 - Values for `--status` (pending, running, waiting, …) and `--owner` (me, user, agent, worker, system, hook)
 
 ---
@@ -517,7 +562,7 @@ Subcommands:
 
 | `cmd` | Args shape | Returns |
 |---|---|---|
-| `schedule` | `{name, when, do, wait?, timeout?, depends_on?, triggers?, tools?, deliver?, deliver_on?, keep_going?, recall?, model?, fallback?, ...}` | `{job_id, status, summary}` |
+| `schedule` | `{name, when, do, wait?, timeout?, depends_on?, triggers?, tools?, deliver?, deliver_headers?, deliver_on?, keep_going?, recall?, model?, fallback?, ...}` | `{job_id, status, summary}` |
 | `wait` | `{until, then?, every?, timeout?, max_polls?, on_timeout?, name?, notify?, i_know?, async?, max_block?}` | Sync: `{outcome, job}` · Async: `{job_id, status}` |
 | `query` | `{id}` — `id` is the job ID, its name, or the start of the ID (also for `cancel`/`pause`/`resume`) | Full job (status, history, transitions) |
 | `trail` | `{id, runs?}` — what the job's last runs did, step by step with times | `{ok, job_id, name, runs}` |
@@ -525,7 +570,7 @@ Subcommands:
 | `cancel` | `{id, reason?}` | `{ok, job_id}` |
 | `pause` | `{id, reason?}` — holds a pending/blocked/waiting job out of the queue (a running one must be cancelled) | `{ok, job_id, status: paused}` |
 | `resume` | `{id}` — puts a paused job back in the queue | `{ok, job_id, status: pending}` |
-| `edit` | `{id, when?, do?, description?, tools?, skills?, deliver?, deliver_on?, timeout?, max_retries?, i_know?, notify?, keep_going?, recall?, model?, fallback?}` — changes a queued job in place; only the fields sent change, and `[]` or `"none"` removes tools, skills or delivery | `{ok, job_id, status, job}` |
+| `edit` | `{id, when?, do?, description?, tools?, skills?, deliver?, deliver_headers?, deliver_on?, timeout?, max_retries?, i_know?, notify?, keep_going?, recall?, model?, fallback?}` — changes a queued job in place; only the fields sent change, and `[]` or `"none"` removes tools, skills or delivery | `{ok, job_id, status, job}` |
 | `run` | `{id}` — fires a pending job now, ahead of its schedule | `{ok, job_id, status, job}` |
 | `clear` | `{filter?: {statuses, name_substr}, older_than?}` — drops **finished** jobs from history; live jobs are never touched, and an agent clears only its own | `{ok, removed: [...]}` |
 | `daemon` | `{action: "status" \| "start" \| "stop" \| "restart"}` — the detached process that keeps the jobs firing after the terminal closes; `status` is the default and changes nothing | `{ok, message, daemon: {running, in_process, socket, stats}}` |
@@ -541,7 +586,7 @@ In `wait`, `every` is the poll interval and `timeout` the wait's budget (the act
 </Note>
 
 <Note>
-**Tools and delivery from the tool.** `schedule` and `wait` take `tools` (`["mcp:github", "@websearch"]`, or one string), `deliver` (`"telegram"`, `"slack:C123"`, or a list) and `deliver_on` (`always`, `success`, `failure`, `change`), with the meaning of the `/schedule` flags above. A request like "every weekday at 18:00 send me on Telegram a summary of today's pull requests" is one `schedule` call: `{"name":"pr-digest","when":"0 18 * * 1-5","do":"/run summarize the pull requests opened today","tools":["mcp:github"],"deliver":"telegram"}`.
+**Tools and delivery from the tool.** `schedule` and `wait` take `tools` (`["mcp:github", "@websearch"]`, or one string), `deliver` (`"telegram"`, `"slack:C123"`, a sink such as `"file:~/out.jsonl"`, `"https://host/path"`, `"sqlite:~/bots.db#results"`, `"redis://host:6379/0#list:key"`, `"dynamodb://table?region=us-east-1"`, `"mongodb://host/db#collection"` or `"plugin:name:argument"`, or a list), `deliver_headers` (`["Name: value"]`, for the HTTP targets) and `deliver_on` (`always`, `success`, `failure`, `change`), with the meaning of the `/schedule` flags above. A request like "every weekday at 18:00 send me on Telegram a summary of today's pull requests" is one `schedule` call: `{"name":"pr-digest","when":"0 18 * * 1-5","do":"/run summarize the pull requests opened today","tools":["mcp:github"],"deliver":"telegram"}`.
 </Note>
 
 <Note>

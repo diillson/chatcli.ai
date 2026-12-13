@@ -8,7 +8,7 @@ icon: "clock"
 O **Scheduler** (codename **Chronos**) é a camada de automação durável do ChatCLI. Ele permite:
 
 <Tip>
-Para uma tarefa de agente que se repete (um resumo diário, um monitor que avisa mudanças), veja [Bots](/pt/tools/bots): o mesmo motor com nome, ferramentas, entrega em chat e memória, criado com `/bot` ou pedindo.
+Para uma tarefa de agente que se repete (um resumo diário, um monitor que avisa mudanças), veja [Bots](/pt/tools/bots): o mesmo motor com nome, ferramentas, entrega (chat, arquivo, API, banco de dados) e memória, criado com `/bot` ou pedindo.
 </Tip>
 
 - **Agendar ações** por tempo absoluto, relativo, cron ou interval.
@@ -190,7 +190,8 @@ Sete tipos de action:
 | `--tools` | nome (repetível, separado por vírgula) | Ferramentas da sessão que a execução do agente pode chamar: `@websearch`, `mcp_<tool>`, `mcp:<servidor>`, `mcp` |
 | `--model` | nome do modelo, ou `PROVIDER:modelo` | O modelo em que roda uma ação `agent:`, de slash command ou `llm:`, no lugar do modelo em que a sessão (ou o daemon) está. `--provider P --model M` é o mesmo que `--model P:M` |
 | `--fallback` | modelo (repetível, até 3) | Modelos tentados, na ordem, quando o anterior é recusado pelo provider (sem crédito, credencial recusada, modelo desconhecido, limite de requisições, provider fora do ar) |
-| `--deliver` | `plataforma[:chat_id]` (repetível) | Envia o resultado para um chat |
+| `--deliver` | `plataforma[:chat_id]`, `file:`, `https://`, `sqlite:`, `redis://`, `dynamodb://`, `mongodb://`, `plugin:` (repetível) | Envia o resultado para um chat, um arquivo, uma API ou um banco de dados |
+| `--deliver-header` | `"Nome: valor"` (repetível) | Um header para os destinos HTTP; um segredo é escrito `${CHATCLI_DELIVER_NOME}` |
 | `--deliver-on` | `always\|success\|failure\|change` | Quando entregar (padrão `always`) |
 | `--keep-going` | — | Um job recorrente sobrevive a uma execução que falha e dispara de novo no próximo horário |
 | `--recall` | 0–10 | A execução do agente recebe os últimos N resultados do job, para um job recorrente saber o que é novo |
@@ -258,6 +259,50 @@ Uma execução agendada de agente começa com as ferramentas do próprio motor: 
 - **A entrega nunca muda como o job termina.** Uma mensagem que não pôde ser enviada fica registrada na execução (`/jobs show` e `/jobs logs` mostram `entrega: sent to telegram; not sent to slack:C1 (…)`), vai para o log, é publicada como `job.delivery_failed` e contada em `chatcli_scheduler_deliveries_total`.
 - As mensagens são cortadas em 3.500 caracteres; a saída inteira fica no histórico do job.
 - Qualquer ação pode entregar, não só execuções de agente: `--do "shell: df -h /"` com `--deliver telegram` funciona do mesmo jeito.
+
+### Entregar o resultado em arquivo, API ou banco de dados
+
+Um destino do `--deliver` também pode ser um **coletor**, sozinho ou ao lado dos chats. Um coletor recebe o resultado como um registro e guarda no seu próprio formato.
+
+```bash
+/schedule pr-digest --cron "0 18 * * 1-5" --do "/run resuma os pull requests de hoje" \
+  --tools mcp:github \
+  --deliver file:~/reports/pr-digest.jsonl \
+  --deliver https://api.example.com/ingest --deliver-header "Authorization: Bearer ${CHATCLI_DELIVER_API_TOKEN}" \
+  --deliver telegram
+```
+
+| Destino | Para onde vai o resultado |
+|---|---|
+| `file:~/out.jsonl` | Um arquivo, criado só para o dono. A extensão escolhe o formato: `.jsonl` / `.ndjson` um registro JSON por linha; `.csv` uma linha por resultado (cabeçalho uma vez); `.json` só o registro mais recente, trocado de forma atômica; qualquer outra, um bloco de texto por resultado |
+| `https://host/caminho` | Uma API HTTP: o registro vai por POST como JSON; qualquer 2xx é entrega feita. Os headers vêm de `--deliver-header "Nome: valor"` (repetível; `none` no edit remove) |
+| `sqlite:~/bots.db#tabela` | Uma tabela SQLite, criada se não existir (padrão `bot_results`): uma linha por resultado |
+| `redis://host:6379/0#list:chave` | Redis: uma lista (`RPUSH`, o padrão), `#stream:chave` (`XADD`), `#channel:nome` (`PUBLISH`) ou `#key:nome` (`SET`, o mais recente). Sem chave, a lista `chatcli:results:<job>`. `rediss://` para TLS |
+| `dynamodb://tabela?region=us-east-1` | Amazon DynamoDB: um item por resultado. Chave de partição `pk` = o nome do job, chave de ordenação `sk` = hora do fim + execução (`?pk=` / `?sk=` dão outros nomes; uma tabela só com chave de partição guarda o mais recente por job). `?profile=` escolhe um perfil AWS; `?endpoint=` aponta para o DynamoDB Local. Credenciais: a cadeia padrão da AWS |
+| `mongodb://usuario:senha@host/banco#colecao` | MongoDB, Atlas (`mongodb+srv://`) e Amazon DocumentDB: um documento por resultado, com datas de verdade. Banco padrão `chatcli`, coleção padrão `bot_results`. O resto do endereço é do driver (TLS, arquivo de CA, replica set). Escritas com retentativa ficam desligadas, a menos que o endereço defina `retryWrites` |
+| `plugin:nome[:argumento]` | Um [plugin](/pt/extensions/plugin-system#plugins-de-entrega) instalado: a porta aberta para qualquer outro banco, fila ou sistema |
+
+**O registro** que todo coletor recebe:
+
+```json
+{
+  "job": "pr-digest", "job_id": "a52a034743ed9647", "run": "mxm2yps2", "attempt": 1,
+  "outcome": "success",
+  "started_at": "2026-12-13T18:00:00Z", "finished_at": "2026-12-13T18:00:11Z", "duration_ms": 11030,
+  "model": "CLAUDEAI:claude-sonnet-5-5",
+  "result": "3 pull requests abertos hoje: …",
+  "delivered_at": "2026-12-13T18:00:11Z",
+  "text": "[pr-digest]\n3 pull requests abertos hoje: …"
+}
+```
+
+`result` é a resposta inteira; `error` aparece numa execução que falhou; `text` é a mensagem que um chat receberia, que é o campo lido pelos webhooks de entrada das ferramentas de chat.
+
+**Segredos ficam fora do job.** Escreva um segredo como `${CHATCLI_DELIVER_NOME}`, num destino ou num header: o job guarda a referência, e o valor é lido do ambiente do processo que roda o job (o daemon, quando é ele que roda) na hora em que o resultado é enviado. Só variáveis que começam com `CHATCLI_DELIVER_` podem ser citadas, então um job não pode ser levado a enviar nenhuma outra variável. Uma variável não definida faz aquela entrega falhar, dizendo o nome. `/jobs show`, `/bot show`, os logs, a trilha e as respostas das ferramentas escondem a senha de uma URL e mostram os nomes dos headers, nunca os valores; `/config scheduler` lista quais dessas variáveis estão definidas.
+
+**Onde um job pode escrever.** Um job escreve sem ninguém olhando, então os caminhos são conferidos na criação do job e de novo a cada escrita: absoluto ou dentro de `~/`, nunca um local de credenciais (`~/.ssh`, `~/.aws`, …), o estado do próprio ChatCLI, um diretório de sistema, um link simbólico ou um diretório. Destinos HTTP passam pelo mesmo cliente protegido das ferramentas web (metadados de nuvem e endereços link-local são recusados, redirecionamentos são conferidos de novo); o Redis também recusa endereços link-local.
+
+Cada destino deixa seu próprio passo na [trilha](#observabilidade), `sent` ou `failed` com o motivo. `--deliver-on` e `[SILENT]` valem para coletores exatamente como para chats. Um processo que não consegue enviar para um chat ainda entrega aos coletores.
 
 ### Um job recorrente que sobrevive a uma execução que falha
 
@@ -420,7 +465,7 @@ O `/jobs clear` também funciona contra o daemon.
 | `--do` | A ação. Ferramentas e skills acompanham o job quando a nova ação pode usá-las |
 | `--description` | A descrição |
 | `--tools`, `--skill` | As ferramentas e skills da execução do agente (repetível; `none` remove) |
-| `--deliver`, `--deliver-on` | Os destinos no chat (repetível; `none` para de entregar) e quando entregar |
+| `--deliver`, `--deliver-on`, `--deliver-header` | Os destinos, chats e coletores (repetível; `none` para de entregar), quando entregar, e os headers dos destinos HTTP (`none` remove) |
 | `--model`, `--provider`, `--fallback` | O modelo em que a ação roda e os de reserva (`none` volta para o modelo da sessão, ou remove os de reserva) |
 | `--timeout`, `--max-retries` | O timeout da ação e o número de retentativas (`0` = sem retentativa) |
 | `--i-know` / `--no-i-know` | Concede ou retira a pré-autorização de shell |
@@ -439,7 +484,7 @@ O `/jobs clear` também funciona contra o daemon.
 O autocomplete (pressione Tab) sugere:
 - Subcomandos (`list`, `show`, `cancel`, `wait`, …)
 - IDs e nomes reais dos jobs para `show`/`cancel`/`pause`/`resume`/`edit`/`run`/`logs`/`wait`
-- As flags do `/jobs edit` e seus valores (servidores MCP e ferramentas embutidas em `--tools`, plataformas de chat em `--deliver`, os modos de `--deliver-on`)
+- As flags do `/jobs edit` e seus valores (servidores MCP e ferramentas embutidas em `--tools`, plataformas de chat e esquemas de coletor em `--deliver`, os modos de `--deliver-on`)
 - Valores para `--status` (pending, running, waiting, …) e `--owner` (me, user, agent, worker, system, hook)
 
 ---
@@ -517,7 +562,7 @@ Subcomandos:
 
 | `cmd` | Args shape | Retorna |
 |---|---|---|
-| `schedule` | `{name, when, do, wait?, timeout?, depends_on?, triggers?, tools?, deliver?, deliver_on?, keep_going?, recall?, model?, fallback?, ...}` | `{job_id, status, summary}` |
+| `schedule` | `{name, when, do, wait?, timeout?, depends_on?, triggers?, tools?, deliver?, deliver_headers?, deliver_on?, keep_going?, recall?, model?, fallback?, ...}` | `{job_id, status, summary}` |
 | `wait` | `{until, then?, every?, timeout?, max_polls?, on_timeout?, name?, notify?, i_know?, async?, max_block?}` | Sync: `{outcome, job}` · Async: `{job_id, status}` |
 | `query` | `{id}` — `id` é o ID do job, o nome dele ou o começo do ID (vale também para `cancel`/`pause`/`resume`) | Job completo (status, history, transitions) |
 | `trail` | `{id, runs?}` — o que as últimas execuções do job fizeram, passo a passo, com horário | `{ok, job_id, name, runs}` |
@@ -525,7 +570,7 @@ Subcomandos:
 | `cancel` | `{id, reason?}` | `{ok, job_id}` |
 | `pause` | `{id, reason?}` — segura um job pending/blocked/waiting fora da fila (um em execução precisa ser cancelado) | `{ok, job_id, status: paused}` |
 | `resume` | `{id}` — devolve um job pausado à fila | `{ok, job_id, status: pending}` |
-| `edit` | `{id, when?, do?, description?, tools?, skills?, deliver?, deliver_on?, timeout?, max_retries?, i_know?, notify?, keep_going?, recall?, model?, fallback?}` — altera um job na fila sem recriá-lo; só mudam os campos enviados, e `[]` ou `"none"` remove ferramentas, skills ou entrega | `{ok, job_id, status, job}` |
+| `edit` | `{id, when?, do?, description?, tools?, skills?, deliver?, deliver_headers?, deliver_on?, timeout?, max_retries?, i_know?, notify?, keep_going?, recall?, model?, fallback?}` — altera um job na fila sem recriá-lo; só mudam os campos enviados, e `[]` ou `"none"` remove ferramentas, skills ou entrega | `{ok, job_id, status, job}` |
 | `run` | `{id}` — dispara agora um job pendente, antes do horário | `{ok, job_id, status, job}` |
 | `clear` | `{filter?: {statuses, name_substr}, older_than?}` — remove jobs **finalizados** do histórico; jobs vivos nunca são tocados, e um agent só limpa os próprios | `{ok, removed: [...]}` |
 | `daemon` | `{action: "status" \| "start" \| "stop" \| "restart"}` — o processo destacado que mantém os jobs disparando depois que o terminal fecha; `status` é o padrão e não muda nada | `{ok, message, daemon: {running, in_process, socket, stats}}` |
@@ -541,7 +586,7 @@ No `wait`, `every` é o intervalo de checagem e `timeout` o limite da espera (o 
 </Note>
 
 <Note>
-**Ferramentas e entrega pela tool.** `schedule` e `wait` aceitam `tools` (`["mcp:github", "@websearch"]`, ou uma string), `deliver` (`"telegram"`, `"slack:C123"`, ou uma lista) e `deliver_on` (`always`, `success`, `failure`, `change`), com o mesmo significado das flags do `/schedule` acima. Um pedido como "todo dia útil às 18h me manda no Telegram um resumo dos pull requests de hoje" vira uma chamada `schedule`: `{"name":"pr-digest","when":"0 18 * * 1-5","do":"/run resumir os pull requests abertos hoje","tools":["mcp:github"],"deliver":"telegram"}`.
+**Ferramentas e entrega pela tool.** `schedule` e `wait` aceitam `tools` (`["mcp:github", "@websearch"]`, ou uma string), `deliver` (`"telegram"`, `"slack:C123"`, um coletor como `"file:~/out.jsonl"`, `"https://host/caminho"`, `"sqlite:~/bots.db#results"`, `"redis://host:6379/0#list:chave"`, `"dynamodb://tabela?region=us-east-1"`, `"mongodb://host/banco#colecao"` ou `"plugin:nome:argumento"`, ou uma lista), `deliver_headers` (`["Nome: valor"]`, para os destinos HTTP) e `deliver_on` (`always`, `success`, `failure`, `change`), com o mesmo significado das flags do `/schedule` acima. Um pedido como "todo dia útil às 18h me manda no Telegram um resumo dos pull requests de hoje" vira uma chamada `schedule`: `{"name":"pr-digest","when":"0 18 * * 1-5","do":"/run resumir os pull requests abertos hoje","tools":["mcp:github"],"deliver":"telegram"}`.
 </Note>
 
 <Note>
