@@ -1,0 +1,155 @@
+---
+title: "Bots — recurring agent tasks"
+sidebarTitle: "Bots"
+description: "A bot is an agent task that runs on a schedule, with the terminal closed, uses builtin and MCP tools, delivers its result to a chat and remembers its last runs. Create and manage bots with /bot, or just ask for one."
+icon: "robot"
+---
+
+A **bot** is an agent task that runs again and again on a schedule. You say what it does, when, which tools it may use and where the result goes; from then on it runs by itself, with the terminal closed when the [daemon](/tools/scheduler#daemon-mode) is up.
+
+```bash
+/bot create pr-digest --cron "0 9 * * 1-5" \
+  --do "List the open pull requests waiting for my review, oldest first, with a one-line summary each." \
+  --tools mcp:github --deliver telegram
+```
+
+Or ask for it in plain language, in any mode. The assistant has the `@bot` tool and turns the request into the same thing:
+
+```text
+> every weekday at 9 send me on Telegram the pull requests waiting for my review
+```
+
+<Note>
+A bot is a [scheduler](/tools/scheduler) job with a name you manage it by. It lives in the same queue, the same write-ahead log and the same daemon as every other job, so it has the same guarantees: it survives a restart, passes the same security policy, retries, and shows up in `/jobs`. `/bot` is the surface made for the recurring-agent case.
+</Note>
+
+## What a bot has
+
+| | |
+|---|---|
+| **Instructions** | The task it performs on every run. Each run starts from nothing, so write a complete task |
+| **Schedule** | Recurring: `--every 30m`, `--every 6h`, or cron `--cron "0 9 * * 1-5"`. A bot cannot be a one-off; for that use `/schedule` |
+| **Tools** | Beyond files, search, shell and git: builtin tools (`@websearch`, `@browser`, …) and the tools of your MCP servers (`mcp:<server>`, `mcp_<tool>`, `mcp`) |
+| **Delivery** | Where the result goes: a chat of the [gateway](/gateway/chat-gateway) (`telegram`, `slack:C0123`), always or only on success, failure or change |
+| **Memory** | Each run is shown the results of its last runs (3 by default), so it can tell what is new and not repeat itself |
+| **Resilience** | A failed run does not end the bot. After 5 failed runs in a row it is paused and tells you why |
+
+## Commands
+
+```bash
+/bot                              # list the bots
+/bot create <name> (--every D | --cron EXPR) --do "<instructions>" [flags]
+/bot show <name>                  # schedule, instructions, tools, delivery, last result
+/bot edit <name> [flags]          # change only what you pass
+/bot pause <name>                 # hold it
+/bot resume <name>                # put it back on its schedule
+/bot run <name>                   # run it now, ahead of its schedule
+/bot logs <name>                  # its runs, with full results
+/bot delete <name>                # stop it for good
+```
+
+| Flag | Value | Description |
+|---|---|---|
+| `--every` / `--cron` | duration / cron expression | The recurring schedule |
+| `--do` | text | The instructions |
+| `--tools` | name (repeatable, comma-separated) | Tools the run may call. `none` on edit removes them |
+| `--deliver` | `platform[:chat_id]` (repeatable) | Where the result goes. `none` on edit stops delivering |
+| `--deliver-on` | `always\|success\|failure\|change` | When to deliver (default `always`) |
+| `--description` | text | One line on what the bot is for |
+| `--skill` | name (repeatable) | Persona skills injected into each run |
+| `--recall` | 0–10 | How many previous results each run is shown (default 3, alias `--memory`) |
+| `--timeout` | duration | Time limit of one run |
+| `--i-know` | — | Pre-authorize shell commands the policy would ask about |
+
+Tab completes the subcommands, the names of your bots, the flags and their values (your MCP servers, the chat platforms, the delivery modes).
+
+## Examples
+
+<Tabs>
+<Tab title="Daily digest">
+```bash
+/bot create pr-digest --cron "0 9 * * 1-5" \
+  --do "List the open pull requests waiting for my review, oldest first, with a one-line summary each." \
+  --tools mcp:github --deliver telegram
+```
+</Tab>
+<Tab title="Monitor that speaks on change">
+```bash
+/bot create price-watch --every 30m \
+  --do "Report the current price of the item at https://example.com/item/42. Answer with the price only." \
+  --tools @websearch --deliver slack:C0123 --deliver-on change
+```
+With `change`, the result is sent only when it differs from the previous one. The first run is the baseline.
+</Tab>
+<Tab title="Only when there is news">
+```bash
+/bot create incident-watch --every 15m \
+  --do "Check the open incidents. Report only incidents opened since your previous run; if there are none, stay silent." \
+  --tools mcp:pagerduty --deliver telegram
+```
+A run whose result is delivered can answer exactly `[SILENT]`, and nothing is sent. Together with the memory of its previous runs, the bot decides by itself when there is something to say.
+</Tab>
+</Tabs>
+
+## Tools and MCP
+
+`--tools` names what a run may call. The names are resolved **when the bot runs**, against the tools of the process that runs it, so a bot uses the MCP servers connected at that moment.
+
+- A tool the process does not have (an MCP server that is not connected, a misspelled name) **fails the run before the model is called**, with the missing names in the error. A bot never answers without the tool it was built around.
+- Naming a tool on the bot is your go-ahead for the run to call it. A rule that **denies** the tool still wins, and shell commands keep their own preflight.
+
+See [Tools for the agent run](/tools/scheduler#tools-for-the-agent-run).
+
+## Delivery
+
+`--deliver` sends the result through the chat platforms configured for the [gateway](/gateway/chat-gateway). A bare platform means its home channel (`CHATCLI_<PLATFORM>_HOME_CHANNEL`).
+
+- A failure is delivered once per failed run, after the run's own retries.
+- A message that cannot be sent never changes how the run ended: it is recorded on the run (`/bot logs` shows `delivery: not sent to …`) and logged.
+
+See [Deliver the result to a chat](/tools/scheduler#deliver-the-result-to-a-chat).
+
+## Running with the terminal closed
+
+A bot runs wherever the jobs run. With no daemon, that is the open session: closing it stops the bots until the next one opens. `/bot create` and `/bot list` say so when no daemon is running.
+
+```bash
+/jobs daemon start      # from inside a session
+chatcli daemon start --detach
+chatcli daemon install  # a service unit, so it comes back after a reboot
+```
+
+The daemon is a whole chatcli without a terminal: it runs the agent, connects to your MCP servers and sends to the chat platforms. See [Daemon mode](/tools/scheduler#daemon-mode).
+
+## When a run fails
+
+- The run's own retries come first.
+- A run that fails for good is a failed run of the bot, not its end: it runs again at its next time.
+- After **5 failed runs in a row** the bot is **paused**; `/bot show` says why, and the pause is delivered. `/bot resume` puts it back with a clean count.
+
+## `@bot` — the tool the assistant uses
+
+The assistant manages your bots with the `@bot` tool, so a plain request is enough: "create a bot that…", "what bots do I have?", "pause the price bot", "make the digest run at 8 instead", "what did the digest say yesterday?".
+
+| `cmd` | Arguments |
+|---|---|
+| `create` | `{name, instructions, when, tools?, deliver?, deliver_on?, description?, skills?, recall?, timeout?, i_know?}` |
+| `list` | `{}` |
+| `show`, `logs` | `{name}` |
+| `edit` | `{name, …}` — only the fields sent change; `[]` or `"none"` removes tools, skills or delivery |
+| `pause`, `resume`, `run`, `delete` | `{name}` |
+
+- Bots belong to you. The tool acts on your behalf in any session and mode, and each call that changes something passes the security policy like any other tool call; the reading ones (`list`, `show`, `logs`) do not ask.
+- Every reply carries `daemon_running`. When it is false the assistant tells you the bots only run while a session is open, and can start the daemon for you (`@scheduler` `daemon`).
+- The tool accepts the words a model reaches for (`task`, `prompt`, `every`, `cron`, `send_to`, `memory`, `update`, `remove`, …).
+
+## Bots and jobs
+
+A bot is a job, so everything in the [Scheduler](/tools/scheduler) page applies, and `/jobs show <bot>` shows it in full. The bot commands refuse to act on a job that is not a bot, and a job cannot be marked as a bot by its own input: the mark is set only by `/bot create` and `@bot create`.
+
+| You want | Use |
+|---|---|
+| An agent task that repeats, with tools, delivery and memory | `/bot` |
+| Something once, at a time or after a delay | `/schedule` |
+| To wait for a condition and then act | `/wait` |
+| A recurring shell command or webhook | `/schedule --cron … --do "shell: …"` |
