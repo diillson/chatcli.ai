@@ -183,6 +183,9 @@ Seven action types:
 | `--async` | — | Accepted for compatibility; `/schedule` never holds the prompt |
 | `--i-know` | — | Acknowledge a dangerous shell command |
 | `--skill` | name (repeatable) | Persona skill(s) injected into the headless `agent:` run at fire time |
+| `--tools` | name (repeatable, comma-separated) | Session tools the agent run may call: `@websearch`, `mcp_<tool>`, `mcp:<server>`, `mcp` |
+| `--deliver` | `platform[:chat_id]` (repeatable) | Send the result to a chat |
+| `--deliver-on` | `always\|success\|failure\|change` | When to deliver (default `always`) |
 </Expandable>
 
 ### Skills travel with the job
@@ -198,6 +201,55 @@ An `agent:` job fires with the same knowledge the creating run had. Skill **name
   --do "agent: review yesterday's commits for regressions" \
   --skill clean-code --skill database-design
 ```
+
+### Tools for the agent run
+
+A scheduled agent run starts with the engine's own tools: files, search, shell, git and tests. `--tools` grants it more, by name:
+
+| Value | Grants |
+|---|---|
+| `@websearch`, `@send`, `@browser`, … | One builtin tool |
+| `mcp_<tool>` | One tool of a connected MCP server |
+| `mcp:<server>` | Every tool of one MCP server |
+| `mcp` | Every tool of every connected MCP server |
+
+```bash
+/schedule pr-digest --cron "0 18 * * 1-5" \
+  --do "/run summarize the pull requests opened today" \
+  --tools mcp:github
+```
+
+- Names are resolved when the job **fires**, against the tools of the process that runs it. In daemon mode that is the daemon, which connects to the same MCP servers your sessions do.
+- A tool the process does not have (an MCP server that is not connected, a misspelled name) **fails the run before the model is called**, with the missing names in the error. The run never goes on without a tool it was built around.
+- Naming a tool on the job is your go-ahead for the run to call it: a tool the security policy would ask about is admitted. A rule that **denies** the tool still wins, and shell commands keep their own preflight (`--i-know`).
+- `--tools` only applies to jobs that start an agent (`/run`, `/agent`, `/coder`, `agent:`); on any other action it is refused.
+
+### Deliver the result to a chat
+
+`--deliver` sends what the job produced to a chat the [gateway](/gateway/chat-gateway) is configured for:
+
+```bash
+# Every weekday at 18:00, to the Telegram home channel
+/schedule pr-digest --cron "0 18 * * 1-5" \
+  --do "/run summarize the pull requests opened today" \
+  --tools mcp:github --deliver telegram
+
+# A monitor that only speaks when something changed
+/schedule price-watch --every 30m \
+  --do "/run report the current price of the item" \
+  --tools @websearch --deliver slack:C0123 --deliver-on change
+```
+
+| Flag | Value | Description |
+|---|---|---|
+| `--deliver` | `platform` or `platform:chat_id` (repeatable) | Where the result goes. A bare platform means its home channel (`CHATCLI_<PLATFORM>_HOME_CHANNEL`) |
+| `--deliver-on` | `always` (default), `success`, `failure`, `change` | When to send. `change` sends a successful result only when it differs from the previous successful one; the first run is the baseline |
+
+- **The agent can stay quiet.** A run whose result is delivered is told so, and answers exactly `[SILENT]` when there is nothing worth sending. That result is never sent and does not move the `change` baseline.
+- **A failure is sent once**, when the job gives up, never on each retry. With `change`, a failure is always sent.
+- **Delivery never changes how the job ends.** A message that cannot be sent is recorded on the execution (`/jobs show`, `/jobs logs` print `delivery: sent to telegram; not sent to slack:C1 (…)`), logged, published as `job.delivery_failed` and counted in `chatcli_scheduler_deliveries_total`.
+- Messages are cut at 3,500 characters; the whole output stays in the job's history.
+- Any action can deliver, not only agent runs: `--do "shell: df -h /"` with `--deliver telegram` works the same way.
 
 ### Examples
 
@@ -239,7 +291,7 @@ Sugar for "wait for X to happen and optionally do Y".
 | `--max-polls <n>` | Give up after `n` checks |
 | `--on-timeout fail\|fire_anyway` | What a timed-out wait does |
 | `--name`, `--description`, `--tag k=v`, `--ttl` | Identity and housekeeping, as in `/schedule` |
-| `--depends-on <id>`, `--max-retries <n>`, `--skill <name>` | As in `/schedule` |
+| `--depends-on <id>`, `--max-retries <n>`, `--skill <name>`, `--tools`, `--deliver`, `--deliver-on` | As in `/schedule` |
 | `--i-know` | Pre-authorize a shell condition or action that would otherwise ask |
 | `--block` | Hold the prompt until the wait ends (aliases `--sync`, `--foreground`) |
 | `--quiet` | Do not announce the end of the wait |
@@ -407,7 +459,7 @@ Subcommands:
 
 | `cmd` | Args shape | Returns |
 |---|---|---|
-| `schedule` | `{name, when, do, wait?, timeout?, depends_on?, triggers?, ...}` | `{job_id, status, summary}` |
+| `schedule` | `{name, when, do, wait?, timeout?, depends_on?, triggers?, tools?, deliver?, deliver_on?, ...}` | `{job_id, status, summary}` |
 | `wait` | `{until, then?, every?, timeout?, max_polls?, on_timeout?, name?, notify?, i_know?, async?, max_block?}` | Sync: `{outcome, job}` · Async: `{job_id, status}` |
 | `query` | `{id}` — `id` is the job ID, its name, or the start of the ID (also for `cancel`/`pause`/`resume`) | Full job (status, history, transitions) |
 | `list` | `{filter?: {owner, statuses, tag, name_substr, include_terminal}}` | `{jobs: [...]}` |
@@ -425,6 +477,10 @@ Agent owner is preserved automatically — `filter.owner == OwnerAgent` by defau
 **The tool keeps the model in control of its own turn.** A `wait` without `async` holds the turn until the condition is met or the wait times out, which is right for seconds and wrong for minutes. `async: true` returns the job ID at once; `max_block: "60s"` holds for at most that long and then returns with the job still running. Either way the model checks back with `query` (by ID or by the `name` it chose), and `notify: true` has the user's terminal announce the end. A waiting job reports `wait_polls`, `wait_deadline` and `wait_detail` in `list`.
 
 In `wait`, `every` is the poll interval and `timeout` the wait's budget (the action's own timeout is `action_timeout`). `schedule` takes `wait_timeout`, `on_timeout` and `notify` as well. Durations accept `30s`, `5m`, `2h`, `1d`, `"10 min"`; one that cannot be read is an error.
+</Note>
+
+<Note>
+**Tools and delivery from the tool.** `schedule` and `wait` take `tools` (`["mcp:github", "@websearch"]`, or one string), `deliver` (`"telegram"`, `"slack:C123"`, or a list) and `deliver_on` (`always`, `success`, `failure`, `change`), with the meaning of the `/schedule` flags above. A request like "every weekday at 18:00 send me on Telegram a summary of today's pull requests" is one `schedule` call: `{"name":"pr-digest","when":"0 18 * * 1-5","do":"/run summarize the pull requests opened today","tools":["mcp:github"],"deliver":"telegram"}`.
 </Note>
 
 <Note>
@@ -683,6 +739,7 @@ Every mutation (create, transition, cancel, fire) writes a JSON line to `~/.chat
 |---|---|---|
 | `chatcli_scheduler_jobs_created_total` | Counter | `owner_kind`, `action_type` |
 | `chatcli_scheduler_jobs_fired_total` | Counter | `outcome`, `action_type` |
+| `chatcli_scheduler_deliveries_total` | Counter | `result` (sent, failed) |
 | `chatcli_scheduler_wait_checks_total` | Counter | `condition_type`, `satisfied` |
 | `chatcli_scheduler_wait_duration_seconds` | Histogram | `condition_type` |
 | `chatcli_scheduler_action_duration_seconds` | Histogram | `action_type`, `outcome` |
@@ -702,7 +759,7 @@ The scheduler publishes on `cli/bus` and fires chatcli hooks:
 - `job.created`, `job.scheduled`, `job.fired`
 - `job.wait_started`, `job.wait_tick`, `job.wait_satisfied`
 - `job.running`, `job.completed`, `job.failed`, `job.timed_out`, `job.cancelled`, `job.skipped`
-- `job.retry_queued`, `job.paused`, `job.resumed`, `job.dependency_resolved`
+- `job.retry_queued`, `job.paused`, `job.resumed`, `job.dependency_resolved`, `job.delivery_failed`
 - `breaker.opened`, `breaker.half_open`, `breaker.closed`
 - `daemon.started`, `daemon.stopped`
 
