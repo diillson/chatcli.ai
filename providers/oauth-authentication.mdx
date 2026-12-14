@@ -55,7 +55,7 @@ Displays the authentication status of all configured providers, including creden
   <Step title="Authorize access">
     **OpenAI:** a local HTTP server captures the callback automatically (port **1455**).
 
-    **Anthropic:** after authorizing, copy the code displayed on the page and paste it in the terminal.
+    **Anthropic:** a local HTTP server on `localhost:<random-port>/callback` captures the code automatically. After you authorize, the browser lands on Anthropic's official success page and the terminal completes the login. If the local server cannot start (port unavailable, firewall) or `CHATCLI_ANTHROPIC_LEGACY_OAUTH=1` is set, ChatCLI falls back to the **copy-and-paste** flow.
 
     **GitHub Copilot:** enter the device code displayed in the terminal on the GitHub page.
   </Step>
@@ -88,39 +88,69 @@ Removes the stored OAuth credentials for the specified provider.
 
 This section describes how each OAuth flow works internally, including URLs, parameters, and ChatCLI behavior.
 
-### Anthropic OAuth (PKCE + Manual Code)
+### Anthropic OAuth (PKCE + Localhost Callback, with a paste fallback)
 
-The Anthropic flow uses OAuth 2.0 with PKCE (Proof Key for Code Exchange) and a manual copy-paste mechanism for the authorization code.
+The Anthropic flow uses OAuth 2.0 with PKCE (Proof Key for Code Exchange) and a local HTTP server on `localhost:<random-port>/callback` that captures the authorization code — the same pattern the Claude Code CLI uses. The **copy-and-paste** flow stays available as an automatic fallback.
+
+#### Primary flow (local callback)
 
 <Steps>
-  <Step title="PKCE generation and browser launch">
-    ChatCLI generates a random `code_verifier` and computes the `code_challenge` using SHA-256 (method `S256`). The browser opens to the authorization URL with the required parameters.
+  <Step title="PKCE generation and local server start">
+    ChatCLI generates a random `code_verifier`, computes the `code_challenge` with SHA-256 (method `S256`), and starts an HTTP server on a random `localhost` port. A 32-byte `state` (base64url, 43 characters) is generated for CSRF protection.
   </Step>
-  <Step title="User authorizes in browser">
-    The user logs into Claude and authorizes access. The console page displays a code in the format `code#state`.
+  <Step title="Browser opens">
+    The browser opens Anthropic's authorization URL with `code=true`, the PKCE challenge, the `state` and a `redirect_uri` that points to the local server.
   </Step>
-  <Step title="User pastes code in terminal">
-    ChatCLI prompts the user to paste the displayed code. The portion after the `#` is the `state` parameter, used in the token exchange.
+  <Step title="User authorizes in the browser">
+    The user logs into Claude and authorizes access. The browser is redirected to `http://localhost:<port>/callback?code=...&state=...`.
+  </Step>
+  <Step title="CSRF validation and token exchange">
+    The local server checks the received `state` against the generated one, exchanges the code for tokens at `platform.claude.com/v1/oauth/token` and shuts down. The browser is redirected to Anthropic's official success page (`platform.claude.com/oauth/code/success`).
+  </Step>
+</Steps>
+
+#### Fallback flow (copy and paste)
+
+Used automatically when the local server cannot bind its port (firewall, port in use) or when `CHATCLI_ANTHROPIC_LEGACY_OAUTH=1` is set.
+
+<Steps>
+  <Step title="Browser opens on the paste flow">
+    ChatCLI opens the authorization URL with `platform.claude.com/oauth/code/callback` as the `redirect_uri`.
+  </Step>
+  <Step title="User copies the code">
+    After authorizing, the page displays a code in the format `code#state`. The user pastes the full text in the terminal — ChatCLI separates code and `state` automatically.
   </Step>
   <Step title="Code exchanged for tokens">
-    ChatCLI sends the code, state, and code_verifier to the token endpoint and receives an access_token + refresh_token.
+    ChatCLI sends the code, `state` and `code_verifier` to the token endpoint and receives an access_token + refresh_token.
   </Step>
 </Steps>
 
 | Parameter | Value |
 |-----------|-------|
-| Auth URL | `https://claude.ai/oauth/authorize` |
-| Token URL | `https://platform.claude.com/v1/oauth/token` |
-| Redirect URI | `https://platform.claude.com/oauth/code/callback` |
+| Auth URL (primary) | `https://claude.com/cai/oauth/authorize` |
+| Auth URL (fallback) | `https://claude.ai/oauth/authorize` |
+| Token URL (both flows) | `https://platform.claude.com/v1/oauth/token` |
+| Redirect URI (primary) | `http://localhost:<random-port>/callback` |
+| Redirect URI (fallback) | `https://platform.claude.com/oauth/code/callback` |
+| Success page | `https://platform.claude.com/oauth/code/success?app=claude-code` |
 | Client ID | `9d1c250a-e61b-44d9-88ed-5944d1962f5e` |
-| Scopes | `org:create_api_key user:profile user:inference` |
+| Scopes | `org:create_api_key user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload` |
 | PKCE Method | `S256` (SHA-256 code challenge) |
+| `state` size | 32 bytes (base64url, 43 characters) |
 
 <Warning>
-The token exchange uses a plain `http.Client` (no custom transport) to avoid TLS fingerprinting issues with Cloudflare. The `User-Agent: claude-cli/2.1.322 (external, cli)` header is required, and the version must track a current Claude Code release: the API refuses the newest models to older versions (`claude_code_version_too_old`; Opus 5.5 requires 2.1.280+, Sonnet 5.5 2.1.284+, Haiku 5.5 2.1.293+, Fable 5.2 2.1.321+). The floor lives in one constant (`auth.ClaudeCodeVersion`) shared by login, refresh, messages and models; when the API asks for a newer release, ChatCLI reads the required release from the error, presents it for the rest of the process and resends the same request — `CHATCLI_CLAUDE_CODE_VERSION` pins a release by hand. Using an HTTP client with `LoggingTransport` or a custom transport causes rejection by Anthropic's CDN.
+**Silent validations on `claude.ai`** — the primary flow **only works** when three parameters are right. Otherwise the authorization page answers just "Invalid request format", with no error code:
+
+- `code=true` must be in the query string
+- `state` must be exactly 32 bytes (43 base64url characters) — a 16-byte `state` is silently rejected
+- The authorization URL must be `claude.com/cai/oauth/authorize` (it 307s to `claude.ai/oauth/authorize`, and the redirect sets cookies the SPA needs)
 </Warning>
 
-Token refresh also uses the plain `http.Client` and the same `User-Agent`, for the same reason. It talks to `platform.claude.com/v1/oauth/token` only: the old `console.anthropic.com` token endpoint was retired and answers 404. When the endpoint says the refresh token is dead (`invalid_grant`), ChatCLI stops retrying and asks for a new `/auth login anthropic`; a process that stays open (daemon, server, a long session) picks up the new login from the credential store on its next request, with no restart.
+<Warning>
+Token exchange and refresh use a plain `http.Client` (no custom transport) to avoid TLS fingerprinting issues with Cloudflare. The `User-Agent: claude-cli/2.1.322 (external, cli)` header is required, and the version must track a current Claude Code release: the API refuses the newest models to older versions (`claude_code_version_too_old`; Opus 5.5 requires 2.1.280+, Sonnet 5.5 2.1.284+, Haiku 5.5 2.1.293+, Fable 5.2 2.1.321+). The floor lives in one constant (`auth.ClaudeCodeVersion`) shared by login, refresh, messages and models; when the API asks for a newer release, ChatCLI reads the required release from the error, presents it for the rest of the process and resends the same request — `CHATCLI_CLAUDE_CODE_VERSION` pins a release by hand. Using an HTTP client with `LoggingTransport` or a custom transport causes rejection by Anthropic's CDN.
+</Warning>
+
+Token refresh talks to `platform.claude.com/v1/oauth/token` only: the old `console.anthropic.com` token endpoint was retired and answers 404. When the endpoint says the refresh token is dead (`invalid_grant`), ChatCLI stops retrying and asks for a new `/auth login anthropic`; a process that stays open (daemon, server, a long session) picks up the new login from the credential store on its next request, with no restart.
 
 ---
 
@@ -362,6 +392,7 @@ When determining which credential to use for a provider, ChatCLI follows this pr
 | `CHATCLI_OPENAI_CLIENT_ID` | Allows overriding the OpenAI OAuth client ID |
 | `CHATCLI_COPILOT_CLIENT_ID` | Allows overriding the GitHub Copilot Device Flow client ID (default: `Ov23lifEydOk2Non90tJ`) |
 | `COPILOT_API_BASE_URL` | Copilot API base URL for enterprise environments (default: `https://api.githubcopilot.com`) |
+| `CHATCLI_ANTHROPIC_LEGACY_OAUTH` | When set to `1`, forces the **copy-and-paste** flow on `/auth login anthropic`, skipping the local callback. Useful where `localhost` is not reachable (containers, SSH without port forwarding, restrictive firewalls). |
 
 ---
 
@@ -371,8 +402,24 @@ When determining which credential to use for a provider, ChatCLI follows this pr
   <Accordion title="Authentication error when clicking the OAuth link (OpenAI)">
     Check that the callback port is not in use by another application. The OpenAI callback server needs port **1455** to capture the return.
   </Accordion>
-  <Accordion title="Code does not appear after authorizing (Anthropic)">
-    The Anthropic flow redirects to the console page that displays the authorization code in the format `code#state`. Copy **the full text** (including the part after the `#`) and paste it in the terminal when prompted. ChatCLI separates the code from the state automatically.
+  <Accordion title="Anthropic: local callback does not work or the browser hangs on localhost">
+    The primary flow uses a local HTTP server on `localhost:<random-port>/callback`. If the port is blocked by a firewall, or `localhost` is not reachable where you are (containers, SSH sessions without port forwarding), force the paste flow:
+
+    ```bash
+    export CHATCLI_ANTHROPIC_LEGACY_OAUTH=1
+    /auth login anthropic
+    ```
+
+    In the paste flow the browser opens a page that displays the code in the format `code#state`. Copy **the full text** (including the part after the `#`) and paste it in the terminal — ChatCLI separates code and state automatically.
+  </Accordion>
+  <Accordion title='Anthropic: authorization page returns "Invalid request format"'>
+    `claude.ai` silently validates three parameters of the primary flow and answers only "Invalid request format" when one is wrong:
+
+    - `code=true` missing from the query string
+    - `state` of a size other than 32 bytes (43 base64url characters)
+    - an authorization URL other than `claude.com/cai/oauth/authorize`
+
+    If you changed the `loginAnthropicLocalhost` function, check these three points first.
   </Accordion>
   <Accordion title="Anthropic: 403 error or connection refused during token exchange">
     This typically occurs when a custom HTTP client (with LoggingTransport) is used. ChatCLI uses a plain `http.Client` for Anthropic token exchange to avoid TLS fingerprinting by Cloudflare. If you are developing, ensure that the `exchangeAnthropicToken` function uses a client without a custom transport.
