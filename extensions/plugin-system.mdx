@@ -266,7 +266,7 @@ chatcli-store deliver --target orders --record '{"job":"pr-digest","job_id":"…
 | `--record` | The result as one JSON object, the same record every sink gets |
 | Exit code `0` | Stored. Anything else is a failed delivery, and what the plugin printed is the reason shown in the trail and the logs |
 
-A minimal sink, in shell:
+The smallest possible sink, for PostgreSQL, in shell (a complete example, step by step, [follows below](#build-one-step-by-step)):
 
 ```bash
 #!/bin/bash
@@ -282,6 +282,104 @@ esac
 - The plugin reads its own credentials (its environment, its config file); ChatCLI passes it none.
 - Only an installed plugin can be a target, under the same [signature rules](#signature-verification) as any plugin. A builtin tool cannot: a delivery is never a way to run one with nobody watching.
 - The plugin must be installed where the job runs (the machine of the daemon, when the daemon runs it). A plugin that is not installed is refused when the job is created.
+
+### Build one, step by step
+
+A complete delivery plugin, from an empty file to a bot using it. This one keeps every result as its own Markdown file, in a folder per bot and per day, which no built-in sink does. It is Python with nothing to install; any language works, since a plugin is just an executable.
+
+<Steps>
+  <Step title="Write the plugin">
+    Save this as `filing` (no extension) and run `chmod +x filing`:
+
+    ```python
+    #!/usr/bin/env python3
+    """A ChatCLI delivery plugin: keeps every result as its own Markdown file,
+    <folder>/<job>/<date>/<time>-<outcome>.md"""
+    import json, os, sys
+    from datetime import datetime
+
+    ROOT = os.path.expanduser(os.environ.get("FILING_ROOT", "~/bot-results"))
+
+    def deliver(target, record):
+        when = datetime.fromisoformat(record["finished_at"])
+        folder = os.path.join(ROOT, target or "results", record["job"], when.strftime("%Y-%m-%d"))
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        path = os.path.join(folder, when.strftime("%H%M%S") + "-" + record["outcome"] + ".md")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("# %s · %s\n\n" % (record["job"], record["outcome"]))
+            f.write("- run: %s\n- model: %s\n- took: %d ms\n\n" % (record["run"], record.get("model", ""), record["duration_ms"]))
+            f.write(record.get("result") or record.get("error") or "")
+            f.write("\n")
+        print("stored " + path)
+
+    def main(argv):
+        if argv[:1] == ["--metadata"]:
+            print(json.dumps({"name": "@filing", "description": "Keeps each delivered result as a Markdown file",
+                              "usage": "@filing deliver --target <folder> --record <json>", "version": "1.0.0"}))
+            return 0
+        if argv[:1] != ["deliver"]:
+            print("usage: filing deliver --target <folder> --record <json>")
+            return 2
+        args = dict(zip(argv[1::2], argv[2::2]))          # --target X --record Y
+        try:
+            deliver(args.get("--target", ""), json.loads(args["--record"]))
+        except Exception as err:                           # what is printed is the reason the trail shows
+            print("filing: %s" % err)
+            return 1
+        return 0
+
+    if __name__ == "__main__":
+        sys.exit(main(sys.argv[1:]))
+    ```
+
+    It has the two things every delivery plugin needs: `--metadata` answers with its name, and `deliver` stores one record and exits `0`, or prints the reason and exits with another code.
+  </Step>
+  <Step title="Try it by hand">
+    Call it the way ChatCLI will, before installing anything:
+
+    ```bash
+    ./filing --metadata
+    ./filing deliver --target reports --record '{"job":"pr-digest","job_id":"a1","run":"r1","outcome":"success","started_at":"2026-12-13T09:00:00-03:00","finished_at":"2026-12-13T09:00:11-03:00","duration_ms":11030,"model":"OPENAI:gpt-6.2-astra","result":"3 pull requests wait for review."}'
+    # stored /home/you/bot-results/reports/pr-digest/2026-12-13/090011-success.md
+    ```
+  </Step>
+  <Step title="Sign it and install it">
+    A plugin loads only when it is signed by a key this machine trusts. For your own plugin, create a key once, trust it, sign and install:
+
+    ```bash
+    chatcli plugin keygen --output ~/my-signing                       # once
+    chatcli plugin trust --key ~/my-signing/plugin-signing.pub        # once per machine
+    chatcli plugin sign --binary ./filing --key ~/my-signing/plugin-signing.key
+    chatcli plugin install ./filing
+    ```
+
+    Sign and install again after every change to the file. `/plugin list` shows it as `@filing`.
+  </Step>
+  <Step title="Point a bot at it">
+    ```bash
+    /bot create pr-digest --every 1d --do "summarize today's pull requests" --deliver plugin:filing:reports
+    /bot run pr-digest
+    /bot trail pr-digest
+    ```
+
+    The last step of the run in the trail is the delivery, marked as sent to `plugin:filing:reports`, and the file is in `~/bot-results/reports/pr-digest/<date>/`. When the plugin exits with an error, that step is marked as failed, with what the plugin printed.
+  </Step>
+</Steps>
+
+To send results somewhere else, keep the file as it is and rewrite only the `deliver` function. What it receives is always the same: the argument after the plugin's name and the record.
+
+| Where to | What `deliver` does |
+|---|---|
+| PostgreSQL, MySQL | One `INSERT` with the record's fields as bound parameters (never built into the SQL text), with the connection string read from the plugin's own environment |
+| A queue (Kafka, SQS, RabbitMQ) | Publish `json.dumps(record)` to the topic or queue named by the target |
+| Object storage (S3, GCS) | Upload the record as `<target>/<job>/<run>.json` |
+| A ticket or an incident system | Open or comment on a ticket only when `record["outcome"]` is `failure` |
+
+Three rules to keep in mind:
+
+- The name in `--metadata` cannot be the name of a builtin tool (`/plugin list` and `chatcli tool list` show the names in use).
+- One call stores one record. ChatCLI does not retry a failed delivery, so the plugin should fail loudly, not half-store.
+- Secrets stay in the plugin's environment or configuration. Where the daemon runs the job, that is the daemon's environment.
 
 ## Signature Verification
 

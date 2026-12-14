@@ -266,7 +266,7 @@ chatcli-store deliver --target orders --record '{"job":"pr-digest","job_id":"…
 | `--record` | O resultado como um objeto JSON, o mesmo registro que todo coletor recebe |
 | Código de saída `0` | Guardado. Qualquer outro é entrega que falhou, e o que o plugin imprimiu é o motivo mostrado na trilha e nos logs |
 
-Um coletor mínimo, em shell:
+O menor coletor possível, para PostgreSQL, em shell (um exemplo completo, passo a passo, [vem logo abaixo](#criando-um-passo-a-passo)):
 
 ```bash
 #!/bin/bash
@@ -282,6 +282,104 @@ esac
 - O plugin lê as próprias credenciais (o ambiente dele, o arquivo de configuração dele); o ChatCLI não passa nenhuma.
 - Só um plugin instalado pode ser destino, sob as mesmas [regras de assinatura](#verificação-de-assinatura) de qualquer plugin. Uma ferramenta embutida não pode: uma entrega nunca é um jeito de rodar uma sem ninguém olhando.
 - O plugin precisa estar instalado onde o job roda (a máquina do daemon, quando é o daemon que roda). Um plugin que não está instalado é recusado na criação do job.
+
+### Criando um, passo a passo
+
+Um plugin de entrega completo, do arquivo vazio até um bot usando. Este guarda cada resultado num arquivo Markdown próprio, numa pasta por bot e por dia, o que nenhum coletor embutido faz. É Python sem nada para instalar; qualquer linguagem serve, porque um plugin é só um executável.
+
+<Steps>
+  <Step title="Escreva o plugin">
+    Salve como `filing` (sem extensão) e rode `chmod +x filing`:
+
+    ```python
+    #!/usr/bin/env python3
+    """Plugin de entrega do ChatCLI: guarda cada resultado num arquivo Markdown próprio,
+    <folder>/<job>/<date>/<time>-<outcome>.md"""
+    import json, os, sys
+    from datetime import datetime
+
+    ROOT = os.path.expanduser(os.environ.get("FILING_ROOT", "~/bot-results"))
+
+    def deliver(target, record):
+        when = datetime.fromisoformat(record["finished_at"])
+        folder = os.path.join(ROOT, target or "results", record["job"], when.strftime("%Y-%m-%d"))
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        path = os.path.join(folder, when.strftime("%H%M%S") + "-" + record["outcome"] + ".md")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("# %s · %s\n\n" % (record["job"], record["outcome"]))
+            f.write("- run: %s\n- model: %s\n- took: %d ms\n\n" % (record["run"], record.get("model", ""), record["duration_ms"]))
+            f.write(record.get("result") or record.get("error") or "")
+            f.write("\n")
+        print("stored " + path)
+
+    def main(argv):
+        if argv[:1] == ["--metadata"]:
+            print(json.dumps({"name": "@filing", "description": "Guarda cada resultado entregue num arquivo Markdown",
+                              "usage": "@filing deliver --target <folder> --record <json>", "version": "1.0.0"}))
+            return 0
+        if argv[:1] != ["deliver"]:
+            print("usage: filing deliver --target <folder> --record <json>")
+            return 2
+        args = dict(zip(argv[1::2], argv[2::2]))          # --target X --record Y
+        try:
+            deliver(args.get("--target", ""), json.loads(args["--record"]))
+        except Exception as err:                           # o que é impresso é o motivo que a trilha mostra
+            print("filing: %s" % err)
+            return 1
+        return 0
+
+    if __name__ == "__main__":
+        sys.exit(main(sys.argv[1:]))
+    ```
+
+    Ele tem as duas coisas que todo plugin de entrega precisa: `--metadata` responde com o nome, e `deliver` guarda um registro e sai com `0`, ou imprime o motivo e sai com outro código.
+  </Step>
+  <Step title="Teste à mão">
+    Chame do jeito que o ChatCLI vai chamar, antes de instalar qualquer coisa:
+
+    ```bash
+    ./filing --metadata
+    ./filing deliver --target reports --record '{"job":"pr-digest","job_id":"a1","run":"r1","outcome":"success","started_at":"2026-12-13T09:00:00-03:00","finished_at":"2026-12-13T09:00:11-03:00","duration_ms":11030,"model":"OPENAI:gpt-6.2-astra","result":"3 pull requests aguardam revisão."}'
+    # stored /home/voce/bot-results/reports/pr-digest/2026-12-13/090011-success.md
+    ```
+  </Step>
+  <Step title="Assine e instale">
+    Um plugin só carrega quando está assinado por uma chave em que esta máquina confia. Para o seu próprio plugin, crie uma chave uma vez, confie nela, assine e instale:
+
+    ```bash
+    chatcli plugin keygen --output ~/my-signing                       # uma vez
+    chatcli plugin trust --key ~/my-signing/plugin-signing.pub        # uma vez por máquina
+    chatcli plugin sign --binary ./filing --key ~/my-signing/plugin-signing.key
+    chatcli plugin install ./filing
+    ```
+
+    Assine e instale de novo a cada mudança no arquivo. O `/plugin list` mostra como `@filing`.
+  </Step>
+  <Step title="Aponte um bot para ele">
+    ```bash
+    /bot create pr-digest --every 1d --do "resuma os pull requests de hoje" --deliver plugin:filing:reports
+    /bot run pr-digest
+    /bot trail pr-digest
+    ```
+
+    O último passo da execução na trilha é a entrega, marcada como enviada para `plugin:filing:reports`, e o arquivo está em `~/bot-results/reports/pr-digest/<data>/`. Quando o plugin sai com erro, esse passo fica marcado como falho, com o que o plugin imprimiu.
+  </Step>
+</Steps>
+
+Para mandar os resultados para outro lugar, mantenha o arquivo como está e reescreva só a função `deliver`. O que ela recebe é sempre a mesma coisa: o argumento depois do nome do plugin e o registro.
+
+| Para onde | O que o `deliver` faz |
+|---|---|
+| PostgreSQL, MySQL | Um `INSERT` com os campos do registro como parâmetros (nunca montados no texto do SQL), com a string de conexão lida do ambiente do próprio plugin |
+| Uma fila (Kafka, SQS, RabbitMQ) | Publica `json.dumps(record)` no tópico ou fila indicado pelo destino |
+| Armazenamento de objetos (S3, GCS) | Envia o registro como `<destino>/<job>/<run>.json` |
+| Um sistema de tickets ou incidentes | Abre ou comenta um ticket só quando `record["outcome"]` é `failure` |
+
+Três regras para ter em mente:
+
+- O nome no `--metadata` não pode ser o de uma ferramenta embutida (o `/plugin list` e o `chatcli tool list` mostram os nomes em uso).
+- Uma chamada guarda um registro. O ChatCLI não tenta de novo uma entrega que falhou, então o plugin deve falhar de forma clara, e não guardar pela metade.
+- Segredos ficam no ambiente ou na configuração do plugin. Onde o daemon roda o job, é o ambiente do daemon.
 
 ## Verificação de Assinatura
 
