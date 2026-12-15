@@ -44,7 +44,8 @@ The `mcp_servers.json` watcher reconciles the live state with what's on disk via
 | Change `command`/`args`/`env` | Stops and restarts with the new config |
 | `enabled: false` | Same as removal (server stops) |
 | File deleted | All servers stop |
-| **0 bytes or malformed JSON** | Logs a warning, **does not abort**; fix and save to reload |
+| One entry that cannot be read | Skipped and named in `/mcp status`; a server already running keeps running |
+| **0 bytes or malformed JSON** | Running servers stay up; `/mcp status` shows the line and column of the error; fix and save to reload |
 
 <Tip>
 Saving an invalid JSON does **not** crash ChatCLI: the manager stays registered and the watcher keeps running. Fix the file in your editor, save it, and the next event triggers `Reload` normally. Useful when editing live during a session.
@@ -53,6 +54,43 @@ Saving an invalid JSON does **not** crash ChatCLI: the manager stays registered 
 ---
 
 ## Format
+
+<Info>
+**Configs from other clients work as pasted.** Besides the list shown below, `mcpServers` accepts an object keyed by server name, as Claude Code, Devin, Cursor, Gemini CLI, Cline and Windsurf write it. See [Configs from other clients](#configs-from-other-clients).
+</Info>
+
+### Comments
+
+`//`, `/* */` and `#` comments are allowed, and so are the commas a commented-out server leaves behind. Commenting one server out turns off only that one:
+
+```json
+{
+  "mcpServers": {
+    "docs": { "command": "npx", "args": ["-y", "docs-mcp"] },
+    // "staging": { "url": "https://staging.example.com/mcp" }
+  }
+}
+```
+
+### Configs from other clients
+
+| You can write | ChatCLI reads it as |
+|:--------------|:--------------------|
+| Servers under `mcpServers`, `servers` (VS Code) or `mcp` (opencode), as a list or as an object keyed by name | `mcpServers` |
+| `type`: `stdio`, `local`, `http`, `streamable-http`, `streamableHttp`, `sse`, `remote` | `transport` |
+| no `transport` at all | `stdio` with a `command`; `sse` when the URL path ends in `/sse`; `http` for any other URL |
+| `httpUrl`, `serverUrl` | `url` |
+| `"command": ["npx", "-y", "pkg"]` | `command` + `args` |
+| `environment`; numbers and booleans as values | `env` |
+| `disabled` | the opposite of `enabled`; `"disabled": true` always turns the server off |
+| `includeTools`, `tools` / `excludeTools` | `enabledTools` / `disabledTools` |
+| `oauth`, flat `oauthClientId`..., Cursor's `auth` with `CLIENT_ID` | [`oauth`](#oauth-with-a-pre-registered-client) |
+
+Two defaults depend on the form. In the **object keyed by name**, a server is on unless disabled, and a timeout of `1000` or more is read as milliseconds. In the **list**, a server is on only with `"enabled": true`, and timeouts are always seconds.
+
+An entry that cannot be read is skipped and named in `/mcp status`; the other servers load normally.
+
+### Fields
 
 ```json
 {
@@ -113,7 +151,7 @@ Saving an invalid JSON does **not** crash ChatCLI: the manager stays registered 
 | `args` | string[] | ❌ | Arguments passed to the command |
 | `env` | object | ❌ | Process environment variables (with `${VAR}` expansion) |
 | `url` | string | sse / http ✅ | Full URL of the MCP endpoint. For `http`, **the trailing slash is significant** — `https://srv/mcp/` and `https://srv/mcp` are different paths; the transport preserves exactly what is in the JSON |
-| `enabled` | bool | ❌ | Default `false`. Disable without removing from config |
+| `enabled` | bool | ❌ | Default `false` in the list form, `true` in the object keyed by name. Disable without removing from config |
 | `overrides` | string[] | ❌ | Built-in plugins this server replaces. Connected, the listed built-ins are hidden from the LLM; on disconnect, they come back automatically. E.g. `["@webfetch", "@websearch"]` |
 
 ### Tier 1 — direct runtime effect
@@ -145,7 +183,7 @@ Saving an invalid JSON does **not** crash ChatCLI: the manager stays registered 
 Any JSON key that isn't one of the fields above is **preserved verbatim** when chatcli rewrites the file. Useful for pasting configs from other clients (AWS EKS MCP, Cline, Cursor) without losing vendor-specific annotations.
 
 Important:
-- Unknown keys are **ignored by the chatcli runtime** — they only survive the save/load round-trip.
+- Unknown keys are **ignored by the chatcli runtime**; `chatcli mcp add` and `remove` change only the entry concerned, so they survive, comments included.
 - They cannot **shadow** a typed field: a hand-edited JSON with `Extensions["command"]` will never override the real `command`.
 - When a key is promoted to a typed field in a future release (e.g. `oauth2`), the content already in `Extensions` migrates automatically.
 
@@ -199,6 +237,17 @@ Always prefer `${VAR}` over literal values (`"GITHUB_TOKEN": "ghp_xxx"`). Plaint
 <Warning>
 Expansion happens **once at process spawn**. If you change `GH_TOKEN` in the shell during a session, an MCP server already running keeps the old value. Use `/mcp restart <name>` to force re-resolution.
 </Warning>
+
+### Placeholder spellings
+
+| Spelling | Value |
+|:---------|:------|
+| `$VAR`, `${VAR}`, `${env:VAR}`, `{env:VAR}` | Environment variable |
+| `${VAR:-default}` | Environment variable, or the default when it is not set |
+| `${file:/path}` | Contents of the file |
+| `${userHome}`, `${workspaceFolder}` | Home directory, current directory |
+
+They work in `env`, `headers`, `auth`, `cwd` and `oauth`. In `command`, `args` and `url` only the forms with braces are resolved, and one that has no value is left as written, for the server's own shell.
 
 ### Recommended patterns
 
@@ -439,9 +488,71 @@ Produces `X-API-Key: <token>`. When `header` is omitted, the default is `X-API-K
 `Authorization`/custom headers are re-applied on every request, so **rotating the env var at runtime** makes the next call carry the fresh token — no `/mcp restart` needed.
 </Warning>
 
-#### OAuth 2.1 (interactive, no config)
+#### OAuth 2.1 (interactive)
 
 The three `auth` modes above are for **pre-minted** tokens. When a remote server instead challenges with `401` + an OAuth flow (e.g. the **AWS MCP server**), you do **not** configure `auth` at all — ChatCLI discovers the authorization server, registers a client dynamically, runs a PKCE browser flow, and stores/refreshes the token in the encrypted auth store automatically. Authorize with `/mcp login <name>` or let the agent call `@mcp-login`. See [OAuth 2.1 authorization](/extensions/mcp-integration#oauth-21-authorization-remote-servers). Optional env var: `CHATCLI_MCP_OAUTH_PORT` (loopback callback port, default `8765`).
+
+#### OAuth with a pre-registered client
+
+Some authorization servers have no dynamic client registration (Microsoft Entra ID, GitHub, most corporate gateways). Register a client there and give its data in `oauth`:
+
+```json
+{
+  "mcpServers": {
+    "corp": {
+      "transport": "http",
+      "url": "https://mcp.example.com/mcp",
+      "oauth": {
+        "clientId": "your-client-id",
+        "scopes": ["api://your-client-id/mcp.read"],
+        "resource": ""
+      }
+    }
+  }
+}
+```
+
+The flat form used by Devin means the same:
+
+```json
+{
+  "mcpServers": {
+    "corp": {
+      "transport": "http",
+      "url": "https://mcp.example.com/mcp",
+      "oauthClientId": "your-client-id",
+      "oauthScopes": ["api://your-client-id/mcp.read"],
+      "oauthResource": ""
+    }
+  }
+}
+```
+
+Then run `/mcp login corp`. Register **`http://localhost:8765/callback`** as the redirect URI of the client.
+
+| Field | Description |
+|:------|:------------|
+| `clientId` | Id of the registered client. Skips dynamic registration |
+| `clientSecret` | Only for confidential clients. Use `${VAR}`, `${env:VAR}` or `${file:/path}` to keep it out of the file. It is never stored elsewhere |
+| `scopes` | List, or one string separated by spaces. Wins over the scopes the server asks for. `offline_access` is added when the authorization server offers it, so the login can be renewed |
+| `resource` | Resource parameter (RFC 8707). Default: the server URL. `""` sends none, which Entra ID needs |
+| `callbackPort` | Port of `http://localhost:PORT/callback`. Default `8765`, or `CHATCLI_MCP_OAUTH_PORT` |
+| `redirectUri` | Whole redirect URI, when another path is registered. Must be `http` on `localhost` or a loopback address |
+| `authServerMetadataUrl` | Discovery document to use instead of the one the server points to |
+| `issuer` | Authorization server to discover instead of the one the server points to |
+| `authorizationUrl`, `tokenUrl` | Endpoints to use instead of the discovered ones. With both there is no discovery |
+
+After changing `clientId` or `resource`, log in again: a token issued to another client is not used.
+
+From the shell:
+
+```bash
+chatcli mcp add --transport http corp https://mcp.example.com/mcp \
+  --client-id your-client-id --oauth-scope api://your-client-id/mcp.read --oauth-resource ''
+
+# or paste the JSON of another client
+chatcli mcp add-json corp '{"type":"http","url":"https://mcp.example.com/mcp","oauth":{"clientId":"your-client-id"}}'
+```
 
 ---
 
