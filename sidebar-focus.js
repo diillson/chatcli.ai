@@ -16,12 +16,21 @@
  * lives in style.css. It is idempotent, survives React re-renders through
  * a throttled MutationObserver, and is a silent no-op if Mintlify changes
  * its markup: the sidebar then simply stays as Mintlify draws it.
+ *
+ * Navigation is client-side, and the address changes before Mintlify has
+ * redrawn the sidebar. The focus is therefore worked out again on every
+ * pass, from the address first, and never kept from an earlier pass: a
+ * pass that runs in between sees the previous page's section still marked
+ * active, and holding on to that answer left the sidebar on the old
+ * section until a reload.
  */
 (function () {
   "use strict";
 
   var focused = null; // title of the focused section, or null for the list
-  var exitedOn = null; // pathname where the reader chose the full list
+  // The reader's own choice, valid only on the page where it was made:
+  // { path, title } with title null for the full list.
+  var manual = null;
   var lastPath = null;
 
   function sections(nav) {
@@ -38,21 +47,31 @@
     return out;
   }
 
-  // The section holding the current page: the one Mintlify marks active,
-  // or the one containing the page's <li id="/path">.
+  // The section holding the current page. The page's own <li id="/path">
+  // answers first, because it depends on the address alone: found inside a
+  // section it names that section, found outside every section (the home
+  // page, Get started) it means the full list. Only when the page is not in
+  // the sidebar at all (its section is collapsed, so its pages are not
+  // rendered) does the section Mintlify marks active decide; that mark lags
+  // behind the address during a navigation, which is why it comes last.
+  // Returns { known, section }.
   function activeSection(nav, path) {
     var list = sections(nav);
-    for (var i = 0; i < list.length; i++) {
-      if (list[i].getAttribute("data-active") === "true") return list[i];
-    }
     var clean = path.replace(/\/+$/, "") || "/";
-    for (var j = 0; j < list.length; j++) {
-      var pages = list[j].querySelectorAll("li[id]");
-      for (var k = 0; k < pages.length; k++) {
-        if (pages[k].id === clean) return list[j];
+    var pages = nav.querySelectorAll("li[id]");
+    for (var k = 0; k < pages.length; k++) {
+      if (pages[k].id !== clean) continue;
+      for (var j = 0; j < list.length; j++) {
+        if (list[j].contains(pages[k])) return { known: true, section: list[j] };
+      }
+      return { known: true, section: null };
+    }
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].getAttribute("data-active") === "true") {
+        return { known: true, section: list[i] };
       }
     }
-    return null;
+    return { known: false, section: null };
   }
 
   function isPortuguese() {
@@ -73,7 +92,7 @@
       '<path d="m15 18-6-6 6-6"/></svg><span class="cc-nav-back-label"></span>';
     b.addEventListener("click", function () {
       focused = null;
-      exitedOn = window.location.pathname;
+      manual = { path: window.location.pathname, title: null };
       collapseAll(nav);
       apply(true, false);
     });
@@ -142,8 +161,12 @@
         }
         var was = nav.hasAttribute("data-cc-focus");
         for (var j = 0; j < list.length; j++) {
-          if (list[j] === target) list[j].setAttribute("data-cc-focused", "1");
-          else list[j].removeAttribute("data-cc-focused");
+          var has = list[j].hasAttribute("data-cc-focused");
+          if (list[j] === target) {
+            if (!has) list[j].setAttribute("data-cc-focused", "1");
+          } else if (has) {
+            list[j].removeAttribute("data-cc-focused");
+          }
         }
         var back = backButton(nav);
         if (!target) {
@@ -168,27 +191,33 @@
     }
   }
 
-  // On every navigation, follow the section that holds the current page,
-  // unless the reader just asked for the full list on this same page.
+  // Follow the section that holds the current page, unless the reader made
+  // their own choice on this same page (the full list, or another section).
+  // Nothing is carried over from the previous pass except that choice.
   function sync() {
     var path = window.location.pathname;
-    // Same page: keep the reader's choice. A page with no focus yet tries
-    // again, since the sidebar may not have rendered on the first pass.
-    if (path === lastPath && (focused !== null || exitedOn !== null)) {
+    var moved = path !== lastPath;
+    lastPath = path;
+    if (manual && manual.path !== path) manual = null;
+    if (manual) {
+      focused = manual.title;
       apply(false, false);
       return;
     }
-    lastPath = path;
-    if (exitedOn !== path) exitedOn = null;
-    if (exitedOn === null) {
-      focused = null;
-      var navs = document.querySelectorAll("#navigation-items");
-      for (var n = 0; n < navs.length && !focused; n++) {
-        var active = activeSection(navs[n], path);
-        if (active) focused = active.getAttribute("data-title");
-      }
+    var before = focused;
+    var title = null;
+    var known = false;
+    var navs = document.querySelectorAll("#navigation-items");
+    for (var n = 0; n < navs.length && !known; n++) {
+      var found = activeSection(navs[n], path);
+      if (!found.known) continue;
+      known = true;
+      title = found.section ? found.section.getAttribute("data-title") : null;
     }
-    apply(false, true);
+    // Sidebar not rendered yet: keep what is shown and wait for the next pass.
+    if (!known && !moved) return;
+    focused = title;
+    apply(false, moved || focused !== before);
   }
 
   // A click on a section in the full list narrows to it. An expanded section
@@ -206,7 +235,7 @@
         if (!nav || nav.hasAttribute("data-cc-focus")) return;
         if (sections(nav).indexOf(li) < 0) return;
         focused = li.getAttribute("data-title");
-        exitedOn = null;
+        manual = { path: window.location.pathname, title: focused };
         if (btn.getAttribute("aria-expanded") === "true") {
           ev.preventDefault();
           ev.stopPropagation();
@@ -234,9 +263,13 @@
   function start() {
     sync();
     try {
+      // data-active is watched as well: Mintlify may move the active mark
+      // without adding or removing a node.
       new MutationObserver(schedule).observe(document.body, {
         childList: true,
-        subtree: true
+        subtree: true,
+        attributes: true,
+        attributeFilter: ["data-active"]
       });
     } catch (_) {
       /* no observer — first paint only */
