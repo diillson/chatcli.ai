@@ -122,67 +122,81 @@ RUNS = [
          types={"user": 70, "assistant": 56, "updates": 76, "temporal": 127, "preference": 28, "multi": 122}),
     dict(key="m2611", total=481, val=246, cost=0.102, tools=3.5, intok=78.6, secs=19.1,
          types={"user": 70, "assistant": 55, "updates": 77, "temporal": 127, "preference": 28, "multi": 124}),
+    dict(key="m2612", total=480, val=247, cost=0.102, tools=3.4, intok=79.4, secs=15.2,
+         types={"user": 70, "assistant": 56, "updates": 78, "temporal": 125, "preference": 29, "multi": 122}),
 ]
 TYPE_N = {"user": 70, "assistant": 56, "updates": 78, "temporal": 133, "preference": 30, "multi": 133}
 TYPE_ORDER = ["user", "assistant", "updates", "temporal", "preference", "multi"]
-# Each question across the six published packs (the five runs above plus the
-# pre-merge run of 2026-10-22): right in all six, changed, wrong in all six.
+# Each question across the seven published packs (the six runs above plus the
+# pre-merge run of 2026-10-22): right in all seven, changed, wrong in all seven.
 STABILITY = {"user": (69, 1, 0), "assistant": (54, 2, 0), "updates": (71, 7, 0),
-             "temporal": (111, 19, 3), "preference": (26, 3, 1), "multi": (103, 27, 3)}
-STABILITY_RUNS = 6
+             "temporal": (110, 20, 3), "preference": (26, 3, 1), "multi": (103, 27, 3)}
+STABILITY_RUNS = 7
 # The 21 misses of 2026-10-24-session-search in the 2026-11-22 run.
 FLIPS4 = {"fixed": 10, "stayed": 11, "new": 8}  # 21 misses before, 19 now
+# The 19 misses of 2026-11-22 in the 2026-12-25 run.
+FLIPS5 = {"fixed": 6, "stayed": 13, "new": 7}  # 19 misses before, 20 now
 
 TEXT["en"].update({
-    "run_date": {"r1": "Oct 20", "r2": "Oct 22", "r3base": "Oct 24", "r3": "Oct 24", "m2611": "Nov 22"},
-    "run_tag": {"r1": "round 1", "r2": "round 2", "r3base": "+ graph", "r3": "+ search", "m2611": "v1.232.0"},
+    "run_date": {"r1": "Oct 20", "r2": "Oct 22", "r3base": "Oct 24", "r3": "Oct 24", "m2611": "Nov 22", "m2612": "Dec 25"},
+    "run_tag": {"r1": "round 1", "r2": "round 2", "r3base": "+ graph", "r3": "+ search", "m2611": "v1.232.0", "m2612": "v1.248.0"},
     "hist_title": "chatcli on LongMemEval-S, run after run",
-    "hist_sub": "Correct answers per full run, with the 95% interval · latest: v1.232.0 on 2026-11-22",
+    "hist_sub": "Correct answers per full run, with the 95% interval · latest: v1.248.0 on 2026-12-25",
     "hist_all": "All 500 questions", "hist_val": "Validation half (260 questions never read)",
     "types_title": "Accuracy by question type, run after run",
-    "types_sub": "Five full runs, 2026-10-20 to 2026-11-22 (v1.232.0) · each panel from 80% to 100%",
+    "types_sub": "Six full runs, 2026-10-20 to 2026-12-25 (v1.248.0) · each panel from 80% to 100%",
     "questions": "%d questions",
     "cost_title": "What a question costs, run after run",
-    "cost_sub": "Averages over the 500 questions of each full run · latest: v1.232.0 on 2026-11-22",
+    "cost_sub": "Averages over the 500 questions of each full run · latest: v1.248.0 on 2026-12-25",
     "m_cost": "Cost per question (answer + judge)", "m_tools": "Tool calls per question",
     "m_intok": "Input tokens per question", "m_secs": "Median time per question",
     "f_cost": "$%.3f", "f_tools": "%.1f", "f_intok": "%.1fk", "f_secs": "%.1f s",
-    "stab_title": "The 500 questions across six published runs",
-    "stab_sub": "One square per question, grouped by type · 2026-10-20 to 2026-11-22",
+    "stab_title": "The 500 questions across seven published runs",
+    "stab_sub": "One square per question, grouped by type · 2026-10-20 to 2026-12-25",
     "stab_row": "%d of %d every run",
-    "stab_always": "%d right in all six runs",
+    "stab_always": "%d right in all seven runs",
     "stab_flip": "%d changed between runs (product fixes and run-to-run variation)",
-    "stab_never": "%d wrong in all six runs",
+    "stab_never": "%d wrong in all seven runs",
     "flip4": {"flip_title": "What happened to the 21 misses of the October run",
               "flip_sub": "29 questions were wrong in at least one of the two runs",
               "row1": "2026-10-24, session search: 21 misses", "row2": "2026-11-22, v1.232.0: 19 misses",
               "fixed": "10 now right", "stayed": "11 still wrong", "new": "8 new",
               "legend": "No change was aimed at these questions: both directions are run-to-run variation"},
+    "flip5": {"flip_title": "What happened to the 19 misses of the November run",
+              "flip_sub": "26 questions were wrong in at least one of the two runs",
+              "row1": "2026-11-22, v1.232.0: 19 misses", "row2": "2026-12-25, v1.248.0: 20 misses",
+              "fixed": "6 now right", "stayed": "13 still wrong", "new": "7 new",
+              "legend": "No change was aimed at these questions: both directions are run-to-run variation"},
 })
 TEXT["pt"].update({
-    "run_date": {"r1": "20/10", "r2": "22/10", "r3base": "24/10", "r3": "24/10", "m2611": "22/11"},
-    "run_tag": {"r1": "rodada 1", "r2": "rodada 2", "r3base": "+ grafo", "r3": "+ busca", "m2611": "v1.232.0"},
+    "run_date": {"r1": "20/10", "r2": "22/10", "r3base": "24/10", "r3": "24/10", "m2611": "22/11", "m2612": "25/12"},
+    "run_tag": {"r1": "rodada 1", "r2": "rodada 2", "r3base": "+ grafo", "r3": "+ busca", "m2611": "v1.232.0", "m2612": "v1.248.0"},
     "hist_title": "chatcli no LongMemEval-S, rodada após rodada",
-    "hist_sub": "Respostas corretas por rodada completa, com o intervalo de 95% · mais recente: v1.232.0 em 22/11/2026",
+    "hist_sub": "Respostas corretas por rodada completa, com o intervalo de 95% · mais recente: v1.248.0 em 25/12/2026",
     "hist_all": "Todas as 500 perguntas", "hist_val": "Metade de validação (260 perguntas nunca lidas)",
     "types_title": "Acurácia por tipo de pergunta, rodada após rodada",
-    "types_sub": "Cinco rodadas completas, de 20/10 a 22/11/2026 (v1.232.0) · cada painel vai de 80% a 100%",
+    "types_sub": "Seis rodadas completas, de 20/10 a 25/12/2026 (v1.248.0) · cada painel vai de 80% a 100%",
     "questions": "%d perguntas",
     "cost_title": "Quanto custa uma pergunta, rodada após rodada",
-    "cost_sub": "Médias sobre as 500 perguntas de cada rodada completa · mais recente: v1.232.0 em 22/11/2026",
+    "cost_sub": "Médias sobre as 500 perguntas de cada rodada completa · mais recente: v1.248.0 em 25/12/2026",
     "m_cost": "Custo por pergunta (resposta + juiz)", "m_tools": "Chamadas de ferramenta por pergunta",
     "m_intok": "Tokens de entrada por pergunta", "m_secs": "Tempo mediano por pergunta",
     "f_cost": "US$ %.3f", "f_tools": "%.1f", "f_intok": "%.1f mil", "f_secs": "%.1f s",
-    "stab_title": "As 500 perguntas em seis rodadas publicadas",
-    "stab_sub": "Um quadrado por pergunta, agrupado por tipo · de 20/10 a 22/11/2026",
+    "stab_title": "As 500 perguntas em sete rodadas publicadas",
+    "stab_sub": "Um quadrado por pergunta, agrupado por tipo · de 20/10 a 25/12/2026",
     "stab_row": "%d de %d em todas",
-    "stab_always": "%d certas nas seis rodadas",
+    "stab_always": "%d certas nas sete rodadas",
     "stab_flip": "%d mudaram entre rodadas (correções no produto e variação entre rodadas)",
-    "stab_never": "%d erradas nas seis rodadas",
+    "stab_never": "%d erradas nas sete rodadas",
     "flip4": {"flip_title": "O que aconteceu com as 21 falhas da rodada de outubro",
               "flip_sub": "29 perguntas erraram em pelo menos uma das duas rodadas",
               "row1": "24/10/2026, busca de sessões: 21 falhas", "row2": "22/11/2026, v1.232.0: 19 falhas",
               "fixed": "10 acertam", "stayed": "11 continuam", "new": "8 novas",
+              "legend": "Nenhuma mudança mirou essas perguntas: os dois sentidos são variação entre rodadas"},
+    "flip5": {"flip_title": "O que aconteceu com as 19 falhas da rodada de novembro",
+              "flip_sub": "26 perguntas erraram em pelo menos uma das duas rodadas",
+              "row1": "22/11/2026, v1.232.0: 19 falhas", "row2": "25/12/2026, v1.248.0: 20 falhas",
+              "fixed": "6 acertam", "stayed": "13 continuam", "new": "7 novas",
               "legend": "Nenhuma mudança mirou essas perguntas: os dois sentidos são variação entre rodadas"},
 })
 # "Changed between runs" in the stability grid. Validated with the dataviz
@@ -229,7 +243,8 @@ def history(lang, mode):
         for g in (85, 90, 95, 100):
             out.append(f'<line x1="{px + 34}" y1="{ypos(g):.1f}" x2="{px + 340}" y2="{ypos(g):.1f}" stroke="{c["track"]}" stroke-width="1"/>')
             out.append(f'<text x="{px + 28}" y="{ypos(g) + 4:.1f}" font-size="11" text-anchor="end" fill="{c["mute"]}">{g}%</text>')
-        xs = [px + 66 + i * 62 for i in range(len(RUNS))]
+        step = min(62, 250 / (len(RUNS) - 1))
+        xs = [round(px + 66 + i * step, 1) for i in range(len(RUNS))]
         vals = [100 * r[field] / n for r in RUNS]
         path = " ".join(f'{"M" if i == 0 else "L"}{x},{ypos(v):.1f}' for i, (x, v) in enumerate(zip(xs, vals)))
         out.append(f'<path d="{path}" fill="none" stroke="{c["second"]}" stroke-width="2" stroke-linejoin="round"/>')
@@ -250,7 +265,7 @@ def history(lang, mode):
 
 
 def types_history(lang, mode):
-    """Small multiples: one panel per question type, the five full runs."""
+    """Small multiples: one panel per question type, every full run."""
     t, c = TEXT[lang], THEME[mode]
     W, rows_h, dec = 760, 152, t["dec"]
     H = 84 + 2 * rows_h + 4
@@ -269,7 +284,8 @@ def types_history(lang, mode):
         for g in (80, 90, 100):
             out.append(f'<line x1="{px + 30}" y1="{ypos(g):.1f}" x2="{px + 176}" y2="{ypos(g):.1f}" stroke="{c["track"]}" stroke-width="1"/>')
             out.append(f'<text x="{px + 25}" y="{ypos(g) + 4:.1f}" font-size="10.5" text-anchor="end" fill="{c["mute"]}">{g}%</text>')
-        xs = [px + 40 + i * 32 for i in range(len(RUNS))]
+        step = min(32, 130 / (len(RUNS) - 1))
+        xs = [round(px + 40 + i * step, 1) for i in range(len(RUNS))]
         vals = [100 * r["types"][key] / n for r in RUNS]
         path = " ".join(f'{"M" if i == 0 else "L"}{x},{ypos(v):.1f}' for i, (x, v) in enumerate(zip(xs, vals)))
         out.append(f'<path d="{path}" fill="none" stroke="{c["teal"]}" stroke-width="2" stroke-linejoin="round"/>')
@@ -299,11 +315,11 @@ def cost_history(lang, mode):
         out.append(f'<line x1="{px}" y1="{base}" x2="{px + 340}" y2="{base}" stroke="{c["track"]}" stroke-width="1"/>')
         for i, r in enumerate(RUNS):
             last = i == len(RUNS) - 1
-            x, h = px + 18 + i * 64, maxh * r[field] / top
+            x, h = round(px + 18 + i * min(64, 286 / (len(RUNS) - 1)), 1), maxh * r[field] / top
             label = (t["f_" + field] % r[field]).replace(".", dec)
             tip = f'{t["run_date"][r["key"]]} {t["run_tag"][r["key"]]}: {label}'
             out.append(f'<path d="M{x},{base} v{-(h - 4):.1f} q0,-4 4,-4 h28 q4,0 4,4 v{h - 4:.1f} z" fill="{c["teal"] if last else c["first"]}"><title>{tip}</title></path>')
-            out.append(f'<text x="{x + 18}" y="{base - h - 7:.1f}" font-size="11.5" text-anchor="middle" font-weight="{"600" if last else "400"}" '
+            out.append(f'<text x="{x + 18}" y="{base - h - 7:.1f}" font-size="{11.5 if len(RUNS) <= 5 else 10.5}" text-anchor="middle" font-weight="{"600" if last else "400"}" '
                        f'fill="{c["ink"] if last else c["mute"]}">{label}</text>')
             out.append(f'<text x="{x + 18}" y="{base + 15}" font-size="10.5" text-anchor="middle" fill="{c["ink"] if last else c["mute"]}">{t["run_date"][r["key"]]}</text>')
             out.append(f'<text x="{x + 18}" y="{base + 28}" font-size="10" text-anchor="middle" fill="{c["mute"]}">{t["run_tag"][r["key"]]}</text>')
@@ -597,7 +613,8 @@ def main():
             (OUT / f"cost-history-{lang}-{mode}.svg").write_text(cost_history(lang, mode) + "\n")
             (OUT / f"stability-{lang}-{mode}.svg").write_text(stability(lang, mode) + "\n")
             (OUT / f"flips-2026-11-{lang}-{mode}.svg").write_text(flips(lang, mode, FLIPS4, "flip4") + "\n")
-    print("wrote", len(TEXT) * len(THEME) * 10, "charts to", OUT)
+            (OUT / f"flips-2026-12-{lang}-{mode}.svg").write_text(flips(lang, mode, FLIPS5, "flip5") + "\n")
+    print("wrote", len(TEXT) * len(THEME) * 14, "charts to", OUT)
 
 
 if __name__ == "__main__":
