@@ -1,10 +1,10 @@
 /*
  * Live release information for the Terminal pages: the latest version of
- * Chatty, chatcli-plugin and ChatCLI, and a download button that picks the
- * Chatty installer for the visitor's system.
+ * Chatty, chatcli-plugin and ChatCLI, and a download button that downloads
+ * the Chatty installer for the visitor's system.
  *
- * The pages carry plain links that work without this script (to the releases
- * page, to npm). The script only improves them, and stays a silent no-op when
+ * The pages carry plain links that work without this script: each installer
+ * has a direct link, and the button starts as the macOS one. The script only improves them, and stays a silent no-op when
  * a lookup fails, when no release exists yet, or when the markup changes.
  * Lookups go to the public GitHub and npm APIs and are kept for half an hour
  * in sessionStorage, so browsing the docs does not spend the visitor's
@@ -21,20 +21,22 @@
   };
   var TEXT = {
     en: {
-      download: "Download Chatty {v} for {os}",
-      other: "Other systems and files",
+      download: "Download Chatty {v}for {os}",
       mac_arm64: "macOS (Apple Silicon)",
       mac_x64: "macOS (Intel)",
       win: "Windows",
-      linux: "Linux (AppImage)"
+      deb: "Linux (.deb)",
+      rpm: "Linux (.rpm)",
+      appimage: "Linux (AppImage)"
     },
     pt: {
-      download: "Baixar o Chatty {v} para {os}",
-      other: "Outros sistemas e arquivos",
+      download: "Baixar o Chatty {v}para {os}",
       mac_arm64: "macOS (Apple Silicon)",
       mac_x64: "macOS (Intel)",
       win: "Windows",
-      linux: "Linux (AppImage)"
+      deb: "Linux (.deb)",
+      rpm: "Linux (.rpm)",
+      appimage: "Linux (AppImage)"
     }
   };
 
@@ -62,13 +64,7 @@
         var data =
           name === "plugin"
             ? { version: String(json.version || "") }
-            : {
-                version: String(json.tag_name || "").replace(/^v/, ""),
-                url: json.html_url,
-                assets: (json.assets || []).map(function (a) {
-                  return { name: a.name, url: a.browser_download_url };
-                })
-              };
+            : { version: String(json.tag_name || "").replace(/^v/, "") };
         if (!data.version) return null;
         try {
           sessionStorage.setItem(key, JSON.stringify({ at: Date.now(), data: data }));
@@ -118,20 +114,24 @@
     return systemPromise;
   }
 
-  function pick(assets, sys) {
-    var want =
-      sys.os === "mac"
-        ? new RegExp("-mac-" + sys.arch + "\\.dmg$")
-        : sys.os === "win"
-          ? /\.exe$/
-          : sys.os === "linux"
-            ? /\.AppImage$/
-            : null;
-    if (!want) return null;
-    for (var i = 0; i < assets.length; i++) {
-      if (want.test(assets[i].name)) return assets[i];
-    }
-    return null;
+  // The installers keep one name across releases, so the link to the latest
+  // release downloads the file itself.
+  var BASE = "https://github.com/diillson/chatty/releases/latest/download/";
+  var FILES = {
+    mac_arm64: "Chatty-mac-arm64.dmg",
+    mac_x64: "Chatty-mac-x64.dmg",
+    win: "Chatty-windows-setup.exe",
+    deb: "Chatty-linux-x64.deb",
+    rpm: "Chatty-linux-x64.rpm",
+    appimage: "Chatty-linux-x64.AppImage"
+  };
+
+  function pick(sys) {
+    if (sys.os === "mac") return "mac_" + sys.arch;
+    if (sys.os === "win") return "win";
+    if (sys.os !== "linux") return null;
+    var ua = navigator.userAgent || "";
+    return /Ubuntu|Debian|Mint/i.test(ua) ? "deb" : /Fedora|Red Hat|CentOS/i.test(ua) ? "rpm" : "appimage";
   }
 
   function setText(el, text) {
@@ -152,18 +152,19 @@
     if (buttons.length === 0) return;
     Promise.all([lookup("chatty"), system()]).then(function (r) {
       var release = r[0];
-      var sys = r[1];
-      if (!release) return;
-      var asset = pick(release.assets, sys);
+      var kind = pick(r[1]);
+      // A phone, a tablet, an unknown system: the page's own link stays.
+      if (!kind) return;
       var words = TEXT[lang()];
+      var label = words.download.replace("{v}", release ? release.version + " " : "").replace("{os}", words[kind]);
       Array.prototype.forEach.call(buttons, function (a) {
-        if (asset) {
-          var os = sys.os === "mac" ? words["mac_" + sys.arch] : words[sys.os];
-          if (a.getAttribute("href") !== asset.url) a.setAttribute("href", asset.url);
-          setText(a, words.download.replace("{v}", release.version).replace("{os}", os));
-        } else if (a.getAttribute("href") !== release.url) {
-          a.setAttribute("href", release.url);
-        }
+        if (a.getAttribute("href") !== BASE + FILES[kind]) a.setAttribute("href", BASE + FILES[kind]);
+        setText(a, label);
+      });
+      var rows = document.querySelectorAll("[data-cc-file]");
+      Array.prototype.forEach.call(rows, function (el) {
+        var mine = el.getAttribute("data-cc-file") === kind;
+        if (el.classList.contains("cc-file-mine") !== mine) el.classList.toggle("cc-file-mine", mine);
       });
     });
   }
