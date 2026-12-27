@@ -1,0 +1,302 @@
+---
+title: "Create a plugin for Chatty"
+sidebarTitle: "Create a plugin"
+description: "Write, test and publish a plugin or theme for Chatty: the anatomy of a plugin, a first one in five minutes, the extension points, keys, menus, talking between the window and the app, and publishing to npm."
+icon: "puzzle-piece"
+---
+
+Anything Chatty shows or does can be changed by a plugin: colors and fonts, new keys and menu items, components added to the window, reactions to what the shell prints. [chatcli-plugin](/terminal/plugin) itself is one, with no special access: everything it does is available to yours.
+
+A plugin is an npm package. Themes are plugins that only change the configuration.
+
+## A plugin in five minutes
+
+Chatty loads development plugins from the `plugins/local` directory inside its [configuration directory](/terminal/chatty#configuration).
+
+<Steps>
+  <Step title="Create the package">
+    ```bash
+    mkdir -p ~/.config/Chatty/plugins/local/chatty-hello
+    cd ~/.config/Chatty/plugins/local/chatty-hello
+    npm init -y
+    ```
+
+    On Windows the directory is `%APPDATA%\Chatty\plugins\local`.
+  </Step>
+  <Step title="Write index.js">
+    ```js index.js
+    // Runs when the configuration is loaded: return it, changed.
+    exports.decorateConfig = (config) => ({
+      ...config,
+      cursorColor: '#5EEAD4',
+      css: `
+        ${config.css || ''}
+        .tabs_nav { border-bottom: 1px solid #1D2B35; }
+      `
+    });
+    ```
+  </Step>
+  <Step title="Turn it on">
+    In `chatty.json`, add the directory name to `localPlugins`:
+
+    ```json
+    "localPlugins": ["chatty-hello"]
+    ```
+  </Step>
+  <Step title="Reload">
+    Saving the config loads the plugin. After changing its code, use **View → Full Reload** for what runs in the window, and restart Chatty for what runs in the app (see [where code runs](#where-code-runs)).
+  </Step>
+</Steps>
+
+**View → Developer Tools** shows `console.log` output and errors from the window. Output from the app side goes to the terminal Chatty was started from; start it with `chatty -v` to see it.
+
+## Anatomy
+
+```
+chatty-hello/
+├── package.json     name, version and "main"
+└── index.js         a CommonJS module that exports extension points
+```
+
+- The module must export **at least one** extension point, or Chatty reports that it "does not expose any extension API methods".
+- It is CommonJS (`exports.x = …`). If you write TypeScript or ES modules, bundle to one CommonJS file and point `main` at it.
+- `react` and `react-dom` are provided by Chatty: do not bundle your own copy. Each decorator also receives them as its second argument (`{React, …}`).
+- Dependencies in `package.json` are installed with the plugin. Native modules must match Chatty's Electron version; prefer pure JavaScript.
+
+## Where code runs
+
+Chatty is an Electron app, and the same module is loaded twice:
+
+| Side | What it is | Extension points that run there |
+| --- | --- | --- |
+| **The app** (main process) | One per Chatty. Has Node and Electron's main-process API: windows, menus, child processes, the file system. | `onApp`, `onWindow`, `onUnload`, `decorateMenu`, `decorateConfig`, `decorateKeymaps`, `decorateEnv`, `decorateBrowserOptions`, `decorateSessionOptions`, `decorateSessionClass`, `decorateWindowClass`, `onWindowClass` |
+| **The window** (renderer) | One per window. A React and Redux app that draws tabs, panes and terminals. | `onRendererWindow`, `middleware`, `reduceUI`, `reduceSessions`, `reduceTermGroups`, every `decorate<Component>`, `get<Component>Props`, `map<Component>State`, `map<Component>Dispatch` |
+
+Module-level state is therefore not shared between the two. To pass something across, use [RPC](#talking-between-the-window-and-the-app).
+
+## Extension points
+
+### Configuration, keys and environment
+
+| Export | Receives | Returns |
+| --- | --- | --- |
+| `decorateConfig(config)` | The user's `config` | The config to use. Themes live here: colors, `css` (the window) and `termCSS` (inside the terminal). |
+| `decorateKeymaps(keymaps)` | The command → keys map | The map with your commands added |
+| `decorateEnv(env)` | The environment of new shells | The environment to use |
+| `decorateMenu(menu)` | Electron's menu template | The template with your items |
+| `decorateBrowserOptions(options)` | The options of a new window | The options to use |
+| `decorateSessionOptions(options)` | The options of a new shell (`shell`, `shellArgs`, `cwd`, `env`…) | The options to use |
+
+Read your own settings from the config, under a key named after your plugin:
+
+```js
+exports.decorateConfig = (config) => {
+  const mine = {color: '#5EEAD4', ...config.chattyHello};
+  return {...config, cursorColor: mine.color};
+};
+```
+
+### The app's lifecycle
+
+| Export | When |
+| --- | --- |
+| `onApp(app)` | Once, when Chatty starts and each time plugins are reloaded |
+| `onWindow(window)` | For each new window; `window.rpc` talks to that window |
+| `onUnload(app)` | Before the plugin is unloaded or reloaded: undo what `onApp` and `onWindow` did |
+| `onRendererWindow(window)` | In the window, once it exists |
+
+### Components
+
+Every component of the window can be wrapped: `decorateHyper` (the whole window), `decorateHeader`, `decorateTabs`, `decorateTab`, `decorateTerms`, `decorateTermGroup`, `decorateSplitPane`, `decorateTerm`, `decorateNotifications`, `decorateNotification`.
+
+A decorator receives the component and returns one that renders it:
+
+```js
+exports.decorateHyper = (Hyper, {React}) =>
+  class extends React.Component {
+    render() {
+      const badge = React.createElement(
+        'div',
+        {style: {position: 'absolute', right: 12, bottom: 8, opacity: 0.6, fontSize: 11}},
+        new Date().toLocaleDateString()
+      );
+      // customChildren are drawn inside the window, above the terminals.
+      return React.createElement(Hyper, {...this.props, customChildren: badge});
+    }
+  };
+```
+
+Rules that keep plugins working together:
+
+- Return a **class component**. Other plugins may decorate the same component, and the chain relies on refs.
+- Pass **every prop** through (`{...this.props}`), `onDecorated` included: it is how plugins reach the real component.
+- Add to `customChildren` and `customInnerChildren` rather than replacing them when they are already set by another plugin.
+
+`get<Component>Props(uid, parentProps, props)` (`getTermProps`, `getTabProps`, `getTabsProps`, `getTermGroupProps`) changes the props a component receives. `map<Component>State(state, map)` and `map<Component>Dispatch(dispatch, map)` (`mapTermsState`, `mapHeaderState`, `mapNotificationsState`, `mapHyperTermState` and their `Dispatch` twins) connect components to the Redux store.
+
+<Note>
+Names such as `decorateHyper` and CSS classes such as `hyper_main` keep the spelling of the terminal Chatty is built on. They are the plugin API, shared with every `hyper-*` package on npm, which is why those plugins work in Chatty unchanged.
+</Note>
+
+### State and actions
+
+The window is a Redux store. `middleware` sees every action; `reduceUI`, `reduceSessions` and `reduceTermGroups` change the state they own.
+
+```js
+// React to what the shell prints.
+exports.middleware = (store) => (next) => (action) => {
+  if (action.type === 'SESSION_ADD_DATA' && /command not found/.test(action.data)) {
+    store.dispatch({type: 'HELLO_NOT_FOUND'});
+  }
+  return next(action);
+};
+
+exports.reduceUI = (state, action) =>
+  action.type === 'HELLO_NOT_FOUND' ? state.set('helloNotFound', Date.now()) : state;
+```
+
+Useful action types: `SESSION_ADD` (a shell started), `SESSION_ADD_DATA` (output arrived), `SESSION_USER_DATA` (the user typed), `SESSION_SET_ACTIVE`, `SESSION_PTY_EXIT`, `CONFIG_LOAD` and `CONFIG_RELOAD` (the config, with your settings, in `action.config`). To see them all as they happen, log `action.type` from a `middleware` and watch **View → Developer Tools**.
+
+The store is not a global: keep the one `middleware` receives if other parts of your plugin need `getState()` or `dispatch()`.
+
+### Keys and commands
+
+Declare the command and its default keys, then handle it.
+
+```js
+exports.decorateKeymaps = (keymaps) => ({
+  'hello:greet': 'ctrl+alt+g',
+  ...keymaps // the user's own choice wins
+});
+
+// In the window: register the handler on the terminals.
+exports.decorateTerms = (Terms, {React}) =>
+  class extends React.Component {
+    constructor(props) {
+      super(props);
+      this.onDecorated = this.onDecorated.bind(this);
+    }
+    onDecorated(terms) {
+      if (terms) {
+        terms.registerCommands({
+          'hello:greet': (event) => {
+            event.preventDefault();
+            console.log('hello from a key');
+          }
+        });
+      }
+      if (this.props.onDecorated) this.props.onDecorated(terms);
+    }
+    render() {
+      return React.createElement(Terms, {...this.props, onDecorated: this.onDecorated});
+    }
+  };
+```
+
+Name commands `<plugin>:<action>`. Users rebind them under `keymaps` in `chatty.json`. Keys use [Mousetrap's names](https://craig.is/killing/mice#keys).
+
+### Menus
+
+```js
+exports.decorateMenu = (menu) => [
+  ...menu,
+  {
+    label: 'Hello',
+    submenu: [{label: 'Greet', click: (item, window) => window && window.rpc.emit('hello greet')}]
+  }
+];
+```
+
+### Talking between the window and the app
+
+Each window has an RPC channel. Messages are a name and one serializable value.
+
+```js
+// The app
+exports.onWindow = (window) => {
+  window.rpc.on('hello ask', () => {
+    window.rpc.emit('hello answer', {home: require('os').homedir()});
+  });
+};
+
+// The window
+exports.onRendererWindow = (window) => {
+  window.rpc.on('hello answer', ({home}) => console.log('home is', home));
+  window.rpc.emit('hello ask');
+};
+```
+
+On the app side, remove what you registered when the plugin unloads, with `window.rpc.emitter.removeListener(name, fn)`: the app's `rpc` object itself has no `removeListener`.
+
+### Writing to the shell
+
+In the window, `window.rpc.emit('data', {uid, data: 'ls\r'})` types into the session `uid` and runs it; the active session is `store.getState().sessions.activeUid`, with the store your `middleware` received. Leave the `\r` out to place a command at the prompt without running it.
+
+## Things that bite
+
+- **Plugins are loaded more than once.** Shortly after start, and on every plugin update, the app side is unloaded and loaded again while windows stay open. Clean up in `onUnload`, and do not assume a window was created after your `onWindow`.
+- **The same component can be decorated by several plugins.** What you receive may already be another plugin's wrapper.
+- **Themes animate.** If you measure layout, measure again after `transitionend`.
+- **Never block.** The window draws the terminal; a slow handler in `middleware` slows typing.
+- **You have the user's rights.** Ask before running anything, and never send what is on screen anywhere without the user choosing to.
+
+## Themes
+
+A theme is a plugin whose only export is `decorateConfig`:
+
+```js
+exports.decorateConfig = (config) => ({
+  ...config,
+  backgroundColor: '#070B10',
+  foregroundColor: '#E6EDF3',
+  cursorColor: '#2DD4BF',
+  selectionColor: 'rgba(45,212,191,0.26)',
+  borderColor: '#16242C',
+  colors: {
+    ...config.colors,
+    blue: '#38A8F0',
+    cyan: '#2DD4BF'
+  }
+});
+```
+
+## Publish
+
+<Steps>
+  <Step title="Prepare package.json">
+    ```json
+    {
+      "name": "chatty-hello",
+      "version": "1.0.0",
+      "description": "Says hello in Chatty",
+      "main": "index.js",
+      "keywords": ["chatty-plugin", "hyper-plugin"],
+      "license": "MIT"
+    }
+    ```
+
+    Use `chatty-theme` and `hyper-theme` for a theme. The `hyper-` keywords make it findable from `chatty s`, which searches npm for them, and tell Hyper users it works there too.
+  </Step>
+  <Step title="Publish to npm">
+    ```bash
+    npm publish
+    ```
+  </Step>
+  <Step title="Install it like a user">
+    Take the name out of `localPlugins`, then:
+
+    ```bash
+    chatty i chatty-hello
+    ```
+
+    or add it to `plugins` in `chatty.json`. Chatty installs it and, with `autoUpdatePlugins` on, keeps it up to date.
+  </Step>
+</Steps>
+
+To pin a version, write `"chatty-hello@1.0.0"` in `plugins`. To install from a URL or a git repository instead of npm, write `"chatty-hello#<url>"`.
+
+## A complete example
+
+[chatcli-plugin](https://github.com/diillson/chatcli-plugin) is a full-size plugin to read: TypeScript bundled into one CommonJS file, both sides of the RPC channel, component decorators, a Redux-free panel, shell integration, unit tests, and an end-to-end test that drives the real terminal. Its [CONTRIBUTING.md](https://github.com/diillson/chatcli-plugin/blob/main/CONTRIBUTING.md) explains the layout.
+
+The list of extension points Chatty accepts is in [`app/plugins/extensions.ts`](https://github.com/diillson/chatty/blob/main/app/plugins/extensions.ts).
