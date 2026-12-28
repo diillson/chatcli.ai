@@ -74,6 +74,29 @@ O Chatty é um app Electron, e o mesmo módulo é carregado duas vezes:
 
 Por isso o estado do módulo não é compartilhado entre os dois. Para passar algo de um lado ao outro, use [RPC](#a-conversa-entre-a-janela-e-o-app).
 
+## Como os plugins são carregados
+
+| Onde | O que fica ali |
+| --- | --- |
+| `plugins/` na [pasta de configuração](/pt/terminal/configuration#onde-fica-o-arquivo) | Os plugins citados em `plugins`, instalados do npm pelo Chatty |
+| `plugins/local/` | Os plugins citados em `localPlugins`: uma pasta para cada, em que o Chatty nunca mexe |
+
+O Chatty instala e atualiza o que está em `plugins`:
+
+- quando `plugins` ou `localPlugins` muda no `chatty.json`;
+- a cada abertura e a cada 5 horas (`autoUpdatePlugins`);
+- em **Tools → Update plugins**.
+
+Depois de uma atualização, o lado do app de cada plugin é descarregado (`onUnload`) e carregado de novo (`onApp`, depois `onWindow` para as janelas já abertas), e uma notificação diz se algo mudou. As janelas passam a usar o código novo com **View → Reload**, que carrega os plugins de novo sem fechar os shells, ou com **Full Reload**, que também os reinicia.
+
+Um nome em `plugins` pode levar uma versão ou uma origem:
+
+| Escrito como | Instala |
+| --- | --- |
+| `"chatty-hello"` | A última versão do npm |
+| `"chatty-hello@1.0.0"` | Aquela versão |
+| `"chatty-hello#<url>"` | De uma URL ou de um repositório git |
+
 ## Pontos de extensão
 
 ### Configuração, atalhos e ambiente
@@ -105,6 +128,16 @@ exports.decorateConfig = (config) => {
 | `onUnload(app)` | Antes de o plugin ser descarregado ou recarregado: desfaça o que `onApp` e `onWindow` fizeram |
 | `onRendererWindow(window)` | Na janela, assim que ela existe |
 
+### Shells e janelas como classes
+
+Para o que as opções acima não alcançam, as próprias classes podem ser trocadas. Estes rodam no app.
+
+| Export | Recebe | Devolve |
+| --- | --- | --- |
+| `decorateSessionClass(Session)` | A classe por trás de cada shell: ela inicia o processo e tem `write(data)`, `resize({cols, rows})` e `destroy()` | Uma classe para usar no lugar, normalmente uma que a estende |
+| `decorateWindowClass(Window)` | A classe das janelas | Uma classe para usar no lugar |
+| `onWindowClass(window)` | Cada objeto de janela, assim que é criado e antes de `onWindow` | Nada |
+
 ### Componentes
 
 Todo componente da janela pode ser embrulhado: `decorateHyper` (a janela inteira), `decorateHeader`, `decorateTabs`, `decorateTab`, `decorateTerms`, `decorateTermGroup`, `decorateSplitPane`, `decorateTerm`, `decorateNotifications`, `decorateNotification`.
@@ -131,6 +164,41 @@ Regras que mantêm os plugins funcionando juntos:
 - Devolva um **componente de classe**. Outros plugins podem decorar o mesmo componente, e a cadeia depende de refs.
 - Repasse **todas as props** (`{...this.props}`), inclusive `onDecorated`: é por ela que os plugins alcançam o componente real.
 - Acrescente a `customChildren` e `customInnerChildren` em vez de substituí-los quando outro plugin já os definiu.
+
+Os componentes, e onde cada um é desenhado:
+
+```
+Hyper                      a janela inteira
+├── Header
+│   └── Tabs
+│       └── Tab
+├── Terms
+│   └── TermGroup          o conteúdo de uma aba
+│       └── SplitPane      presente quando a aba está dividida
+│           └── TermGroup
+│               └── Term   um terminal
+└── Notifications
+    └── Notification
+```
+
+O segundo argumento de todo decorador traz o que você precisa para desenhar:
+
+| Nome | O que é |
+| --- | --- |
+| `React` | O React do Chatty. Use este. |
+| `PureComponent` | `React.PureComponent` |
+| `notify(title, body, {error})` | Mostra uma notificação do sistema. Um `error` passado no terceiro argumento também é escrito no console do Developer Tools. |
+| `Notification` | O componente com que o Chatty desenha os avisos dentro da janela, para você reusar |
+
+Props que deixam você acrescentar a um componente sem substituí-lo:
+
+| Prop | Aceita por | Onde é desenhada |
+| --- | --- | --- |
+| `customChildren` | `Hyper`, `Header`, `Tabs`, `Tab`, `Terms`, `Term`, `Notifications`, `Notification` | Depois do conteúdo do próprio componente |
+| `customChildrenBefore` | Os mesmos, menos `Hyper` | Antes dele |
+| `customInnerChildren` | `Hyper` | Dentro da moldura da janela, depois dos terminais |
+| `onDecorated(instance)` | Todos | Chamada com o componente real, para você chamar os métodos dele |
+| `onCursorMove(frame)` | `Term` | Chamada quando o cursor se move, com `x`, `y`, `width` e `height` em pixels e `col` e `row` em células |
 
 `get<Componente>Props(uid, parentProps, props)` (`getTermProps`, `getTabProps`, `getTabsProps`, `getTermGroupProps`) muda as props que um componente recebe. `map<Componente>State(state, map)` e `map<Componente>Dispatch(dispatch, map)` (`mapTermsState`, `mapHeaderState`, `mapNotificationsState`, `mapHyperTermState` e seus pares `Dispatch`) ligam os componentes ao store do Redux.
 
@@ -231,6 +299,61 @@ No lado do app, remova o que você registrou quando o plugin for descarregado, c
 ### Escrever no shell
 
 Na janela, `window.rpc.emit('data', {uid, data: 'ls\r'})` digita na sessão `uid` e executa; a sessão ativa é `store.getState().sessions.activeUid`, com o store que o seu `middleware` recebeu. Tire o `\r` para deixar o comando no prompt sem executar.
+
+### O terminal em si
+
+Cada `Term` desenha com o [xterm.js](https://xtermjs.org). A instância que o seu decorador recebe por `onDecorated` o tem em `term.term`, com toda a API do xterm.js: ler o buffer, a seleção, acrescentar decorações e addons.
+
+```js
+exports.decorateTerm = (Term, {React}) =>
+  class extends React.Component {
+    constructor(props) {
+      super(props);
+      this.onDecorated = this.onDecorated.bind(this);
+    }
+    onDecorated(term) {
+      if (term) {
+        // term.term é o Terminal do xterm.js
+        term.term.onSelectionChange(() => console.log(term.term.getSelection()));
+      }
+      if (this.props.onDecorated) this.props.onDecorated(term);
+    }
+    render() {
+      return React.createElement(Term, {...this.props, onDecorated: this.onDecorated});
+    }
+  };
+```
+
+### Efeitos
+
+O que uma ação faz além de mudar o estado — digitar num shell, abrir uma janela — viaja com ela como uma função em `effect`, que o Chatty chama depois dos reducers. Como o seu `middleware` roda antes, ele pode deixar o efeito passar, trocá-lo, adiá-lo ou descartá-lo:
+
+```js
+exports.middleware = () => (next) => (action) => {
+  if (action.type === 'UI_FONT_SIZE_INCR') {
+    // O tamanho nunca aumenta: a ação passa, o efeito dela não.
+    return next({...action, effect: undefined});
+  }
+  return next(action);
+};
+```
+
+As suas próprias ações podem levar um `effect` do mesmo jeito.
+
+### O que o Chatty acrescenta ao Electron
+
+No app, os objetos que o seu plugin recebe têm mais do que o Electron dá a eles:
+
+| Objeto | Acréscimo | O que é |
+| --- | --- | --- |
+| `app` | `app.config` | O módulo de configuração: `getConfig()`, `getProfiles()`, `getProfileConfig(name)`, `getKeymaps()`, `subscribe(fn)` para saber das mudanças |
+| `app` | `app.plugins` | O módulo de plugins: `getDecoratedConfig(profile)`, `getDecoratedKeymaps()`, `subscribe(fn)` para saber das atualizações de plugins |
+| `app` | `app.getWindows()` | Um `Set` com as janelas abertas |
+| `app` | `app.getLastFocusedWindow()` | A janela usada por último |
+| `app` | `app.createWindow(fn, options, profile)` | Abre uma janela. `fn` é chamada com ela; `options` aceita `size` e `position`; `profile` é o nome de um [perfil](/pt/terminal/configuration#perfis) |
+| `window` | `window.rpc` | O canal para aquela janela; veja [acima](#a-conversa-entre-a-janela-e-o-app) |
+| `window` | `window.sessions` | Um `Map` do `uid` da sessão para o shell que roda nela |
+| `window` | `window.profileName` | O perfil com que a janela foi aberta |
 
 ## O que costuma morder
 
